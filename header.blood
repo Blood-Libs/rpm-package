@@ -1,0 +1,667 @@
+/// Zero-allocation RPM Header Structure (`HeaderView`), `IndexEntry`, region tag
+/// inspection (`HEADERSIGNATURES = 62` / `HEADERIMMUTABLE = 63`), and zero-copy
+/// typed readers & iterators (`IndexEntryIter`, `StringArrayIter`, `U16ArrayIter`,
+/// `U32ArrayIter`, `U64ArrayIter`).
+///
+/// Every view and iterator type derives `Copy` and borrows directly from the input
+/// `[u8]` slice with zero heap allocations (`@budget(max_heap_allocs: 0)`).
+namespace rpm_package
+
+/// A single decoded 16-byte RPM Header index table entry.
+@derive(Copy, Eq, Show)
+pub struct IndexEntry {
+    pub tag: u32
+    pub data_type: RpmTagType
+    pub offset: u32
+    pub count: u32
+}
+
+/// Decoded RPM Header region trailer (`HEADERSIGNATURES = 62` or `HEADERIMMUTABLE = 63`).
+@derive(Copy, Eq, Show)
+pub struct RegionInfo {
+    /// Region tag number (`62` for signature header, `63` for main header).
+    pub tag: u32
+    /// Offset of the 16-byte trailer inside the header data store.
+    pub trailer_store_offset: u32
+    /// Positive byte magnitude of the negative backward index offset (`entries * 16`).
+    pub negative_offset_mag: u32
+    /// Number of index entries covered by the immutable region (including region tag).
+    pub region_entry_count: u32
+}
+
+/// Zero-copy, fully validated view over a single RPM Header section (Signature or Main).
+///
+/// Layout of `raw`:
+/// - `0..16`: Header intro (`[0x8E, 0xAD, 0xE8, 0x01, 0, 0, 0, 0]`, `index_count`, `data_size`)
+/// - `16..store_offset`: `index_count` entries of 16 bytes each
+/// - `store_offset..store_offset + data_size`: Data store bytes
+@derive(Copy, Eq)
+pub struct HeaderView {
+    pub raw: [u8]
+    pub index_count: u32
+    pub data_size: u32
+    pub store_offset: u64
+    pub is_signature: bool
+}
+
+/// Validate `count` consecutive NUL-terminated strings starting at `pos` inside `raw[..limit]`.
+@inline(always)
+priv fn validate_nul_strings(
+    raw: [u8],
+    tag: u32,
+    start_pos: u64,
+    limit: u64,
+    count: u32,
+) fails { RpmError } {
+    let pos: u64 = start_pos
+    let rem: u32 = count
+    while rem > 0u32 {
+        let .Some(nul_at) = find_nul(raw, pos, limit) else {
+            fail .UnterminatedString { tag, offset: pos }
+        }
+        pos = nul_at + 1u64
+        rem -= 1u32
+    }
+}
+
+/// Parse and strictly validate an RPM Header starting at byte `0` of `data`.
+///
+/// Validates magic `0x8E 0xAD 0xE8`, version `1`, reserved zero bytes, librpm size limits,
+/// valid tag data types `0..=9`, natural alignment (`INT16` %2, `INT32` %4, `INT64` %8),
+/// data store bounds, and NUL termination of all string tags — in zero heap allocations.
+pub fn HeaderView.parse(data: [u8], is_signature: bool) -> HeaderView from { data } fails { RpmError } {
+    if data.len() < INDEX_HEADER_SIZE {
+        fail .Truncated { needed: INDEX_HEADER_SIZE, available: data.len() }
+    }
+    let b0: u8 = data[0u64]
+    let b1: u8 = data[1u64]
+    let b2: u8 = data[2u64]
+    if b0 != 0x8Eu8 || b1 != 0xADu8 || b2 != 0xE8u8 {
+        fail .InvalidHeaderMagic { b0, b1, b2 }
+    }
+    let version: u8 = data[3u64]
+    if version != HEADER_VERSION {
+        fail .UnsupportedHeaderVersion { version }
+    }
+    let reserved: u32 = std.bytes.load_u32_be(data, 4u64)
+    if reserved != 0u32 {
+        fail .NonZeroHeaderReserved { raw: reserved }
+    }
+
+    let index_count: u32 = std.bytes.load_u32_be(data, 8u64)
+    let data_size: u32 = std.bytes.load_u32_be(data, 12u64)
+
+    if index_count > HEADER_MAX_ENTRIES {
+        fail .EntryCountLimitExceeded { count: index_count, limit: HEADER_MAX_ENTRIES }
+    }
+    if data_size > HEADER_MAX_DATA_SIZE {
+        fail .DataSizeLimitExceeded { size: data_size, limit: HEADER_MAX_DATA_SIZE }
+    }
+
+    let index_bytes: u64 = index_count.to_u64() * INDEX_ENTRY_SIZE
+    let store_offset: u64 = INDEX_HEADER_SIZE + index_bytes
+    let data_size_u64: u64 = data_size.to_u64()
+    let total_size: u64 = store_offset + data_size_u64
+    if total_size > HEADER_MAX_SIZE {
+        fail .HeaderSizeLimitExceeded { size: total_size, limit: HEADER_MAX_SIZE }
+    }
+    if data.len() < total_size {
+        fail .Truncated { needed: total_size, available: data.len() }
+    }
+
+    let raw: [u8] = data[0u64..total_size]
+    let i: u64 = 0u64
+    let n_entries: u64 = index_count.to_u64()
+    while i < n_entries {
+        let entry_at: u64 = INDEX_HEADER_SIZE + i * INDEX_ENTRY_SIZE
+        let tag: u32 = std.bytes.load_u32_be(raw, entry_at)
+        let raw_type: u32 = std.bytes.load_u32_be(raw, entry_at + 4u64)
+        let raw_offset: u32 = std.bytes.load_u32_be(raw, entry_at + 8u64)
+        let count: u32 = std.bytes.load_u32_be(raw, entry_at + 12u64)
+
+        let .Some(dt) = RpmTagType.from_u32(raw_type) else {
+            fail .InvalidTagDataType { tag, raw_type }
+        }
+
+        // Reject negative signed 32-bit offsets or offsets past data store end.
+        if (raw_offset & 0x8000_0000u32) != 0u32 || raw_offset > data_size {
+            fail .EntryOffsetOutOfBounds {
+                tag,
+                raw_offset,
+                store_size: data_size_u64,
+            }
+        }
+
+        let off_u64: u64 = raw_offset.to_u64()
+        let align: u64 = dt.alignment()
+        if align > 1u64 && (off_u64 % align) != 0u64 {
+            fail .UnalignedEntryOffset { tag, offset: off_u64, alignment: align }
+        }
+
+        let rem_store: u64 = data_size_u64 - off_u64
+        match dt {
+            .Null => (),
+            .Bin => {
+                let needed: u64 = count.to_u64()
+                if needed > rem_store {
+                    fail .EntryDataOutOfBounds {
+                        tag,
+                        offset: off_u64,
+                        needed,
+                        store_size: data_size_u64,
+                    }
+                }
+            },
+            .Char | .Int8 => {
+                if count > HEADER_MAX_ARRAY_ITEMS {
+                    fail .ArrayItemCountLimitExceeded { tag, count, limit: HEADER_MAX_ARRAY_ITEMS }
+                }
+                let needed: u64 = count.to_u64()
+                if needed > rem_store {
+                    fail .EntryDataOutOfBounds {
+                        tag,
+                        offset: off_u64,
+                        needed,
+                        store_size: data_size_u64,
+                    }
+                }
+            },
+            .Int16 => {
+                if count > HEADER_MAX_ARRAY_ITEMS {
+                    fail .ArrayItemCountLimitExceeded { tag, count, limit: HEADER_MAX_ARRAY_ITEMS }
+                }
+                let needed: u64 = count.to_u64() * 2u64
+                if needed > rem_store {
+                    fail .EntryDataOutOfBounds {
+                        tag,
+                        offset: off_u64,
+                        needed,
+                        store_size: data_size_u64,
+                    }
+                }
+            },
+            .Int32 => {
+                if count > HEADER_MAX_ARRAY_ITEMS {
+                    fail .ArrayItemCountLimitExceeded { tag, count, limit: HEADER_MAX_ARRAY_ITEMS }
+                }
+                let needed: u64 = count.to_u64() * 4u64
+                if needed > rem_store {
+                    fail .EntryDataOutOfBounds {
+                        tag,
+                        offset: off_u64,
+                        needed,
+                        store_size: data_size_u64,
+                    }
+                }
+            },
+            .Int64 => {
+                if count > HEADER_MAX_ARRAY_ITEMS {
+                    fail .ArrayItemCountLimitExceeded { tag, count, limit: HEADER_MAX_ARRAY_ITEMS }
+                }
+                let needed: u64 = count.to_u64() * 8u64
+                if needed > rem_store {
+                    fail .EntryDataOutOfBounds {
+                        tag,
+                        offset: off_u64,
+                        needed,
+                        store_size: data_size_u64,
+                    }
+                }
+            },
+            .String => {
+                if count > HEADER_MAX_ARRAY_ITEMS {
+                    fail .ArrayItemCountLimitExceeded { tag, count, limit: HEADER_MAX_ARRAY_ITEMS }
+                }
+                validate_nul_strings(raw, tag, store_offset + off_u64, total_size, 1u32)?
+            },
+            .StringArray | .I18nString => {
+                if count > HEADER_MAX_ARRAY_ITEMS {
+                    fail .ArrayItemCountLimitExceeded { tag, count, limit: HEADER_MAX_ARRAY_ITEMS }
+                }
+                validate_nul_strings(raw, tag, store_offset + off_u64, total_size, count)?
+            },
+        }
+
+        i += 1u64
+    }
+
+    HeaderView {
+        raw,
+        index_count,
+        data_size,
+        store_offset,
+        is_signature,
+    }
+}
+
+/// Number of index entries in `h`.
+@inline(always)
+pub fn HeaderView.entry_count(h: HeaderView) -> u32 { h.index_count }
+
+/// Byte size of the data store section of `h`.
+@inline(always)
+pub fn HeaderView.data_store_size(h: HeaderView) -> u32 { h.data_size }
+
+/// Exact unpadded byte length of `h` (`16 + index_count * 16 + data_size`).
+@inline(always)
+pub fn HeaderView.byte_len(h: HeaderView) -> u64 { h.raw.len() }
+
+/// Number of trailing alignment padding bytes (`0..=7`) following a Signature Header (`0` for Main).
+@inline(always)
+pub fn HeaderView.padding_len(h: HeaderView) -> u64 {
+    if h.is_signature {
+        align_padding_u64(h.data_size.to_u64(), SIG_HEADER_ALIGN)
+    } else {
+        0u64
+    }
+}
+
+/// Total on-disk byte span of `h` including Signature Header 8-byte alignment padding.
+@inline(always)
+pub fn HeaderView.padded_len(h: HeaderView) -> u64 {
+    h.raw.len() + h.padding_len()
+}
+
+/// Borrow the raw data store bytes of `h`.
+@inline(always)
+pub fn HeaderView.store_bytes(h: HeaderView) -> [u8] from { h } {
+    h.raw[h.store_offset..h.raw.len()]
+}
+
+/// Decode the `idx`-th index entry (`0 <= idx < entry_count`), or `.None` if out of range.
+@inline(always)
+pub fn HeaderView.entry_at(h: HeaderView, idx: u32) -> Option<IndexEntry> {
+    if idx >= h.index_count {
+        return .None
+    }
+    let at: u64 = INDEX_HEADER_SIZE + idx.to_u64() * INDEX_ENTRY_SIZE
+    let tag: u32 = std.bytes.load_u32_be(h.raw, at)
+    let raw_type: u32 = std.bytes.load_u32_be(h.raw, at + 4u64)
+    let offset: u32 = std.bytes.load_u32_be(h.raw, at + 8u64)
+    let count: u32 = std.bytes.load_u32_be(h.raw, at + 12u64)
+    let .Some(dt) = RpmTagType.from_u32(raw_type) else {
+        return .None
+    }
+    .Some(IndexEntry { tag, data_type: dt, offset, count })
+}
+
+/// Look up the first `IndexEntry` matching `tag`, or `.None` if absent (zero heap allocs).
+@inline(always)
+pub fn HeaderView.find_entry(h: HeaderView, tag: u32) -> Option<IndexEntry> {
+    let i: u64 = 0u64
+    let n: u64 = h.index_count.to_u64()
+    while i < n {
+        let at: u64 = INDEX_HEADER_SIZE + i * INDEX_ENTRY_SIZE
+        if std.bytes.load_u32_be(h.raw, at) == tag {
+            let raw_type: u32 = std.bytes.load_u32_be(h.raw, at + 4u64)
+            let offset: u32 = std.bytes.load_u32_be(h.raw, at + 8u64)
+            let count: u32 = std.bytes.load_u32_be(h.raw, at + 12u64)
+            let .Some(dt) = RpmTagType.from_u32(raw_type) else {
+                return .None
+            }
+            return .Some(IndexEntry { tag, data_type: dt, offset, count })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// True if `tag` is present in `h`.
+@inline(always)
+pub fn HeaderView.has_tag(h: HeaderView, tag: u32) -> bool {
+    h.find_entry(tag) is .Some(_)
+}
+
+/// Inspect the immutable region tag (`HEADERSIGNATURES = 62` or `HEADERIMMUTABLE = 63`), if present.
+pub fn HeaderView.region_info(h: HeaderView) -> Option<RegionInfo> fails { RpmError } {
+    let expected_tag: u32 = if h.is_signature { TAG_HEADERSIGNATURES } else { TAG_HEADERIMMUTABLE }
+    let .Some(entry) = h.find_entry(expected_tag) else {
+        return .None
+    }
+    if entry.data_type != .Bin || entry.count != 16u32 {
+        fail .InvalidRegionTag { tag: expected_tag }
+    }
+    let at: u64 = h.store_offset + entry.offset.to_u64()
+    let tr_tag: u32 = std.bytes.load_u32_be(h.raw, at)
+    let tr_type: u32 = std.bytes.load_u32_be(h.raw, at + 4u64)
+    let tr_off_raw: u32 = std.bytes.load_u32_be(h.raw, at + 8u64)
+    let tr_count: u32 = std.bytes.load_u32_be(h.raw, at + 12u64)
+    if tr_tag != expected_tag || tr_type != 7u32 || tr_count != 16u32 {
+        fail .InvalidRegionTag { tag: expected_tag }
+    }
+    // Trailer offset must be a negative signed 32-bit multiple of 16 within the index table.
+    if (tr_off_raw & 0x8000_0000u32) == 0u32 {
+        fail .InvalidRegionTag { tag: expected_tag }
+    }
+    let mag: u32 = neg_u32_be(tr_off_raw)
+    if mag == 0u32 || (mag % 16u32) != 0u32 {
+        fail .InvalidRegionTag { tag: expected_tag }
+    }
+    let region_entries: u32 = mag / 16u32
+    if region_entries > h.index_count {
+        fail .InvalidRegionTag { tag: expected_tag }
+    }
+    .Some(RegionInfo {
+        tag: expected_tag,
+        trailer_store_offset: entry.offset,
+        negative_offset_mag: mag,
+        region_entry_count: region_entries,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Iterators (`@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over every `IndexEntry` in a `HeaderView`.
+@derive(Copy)
+pub struct IndexEntryIter {
+    priv header: HeaderView
+    priv pos: u32
+}
+
+@inline(always)
+pub fn HeaderView.entries(h: HeaderView) -> IndexEntryIter from { h } {
+    IndexEntryIter { header: h, pos: 0u32 }
+}
+
+@inline(always)
+pub fn IndexEntryIter.len(it: IndexEntryIter) -> u32 {
+    it.header.index_count - it.pos
+}
+
+@inline(always)
+pub fn IndexEntryIter.next(mut it: IndexEntryIter) -> Option<IndexEntry> {
+    if it.pos >= it.header.index_count {
+        return .None
+    }
+    let e: Option<IndexEntry> = it.header.entry_at(it.pos)
+    it.pos += 1u32
+    e
+}
+
+/// Zero-allocation iterator over NUL-terminated string slices (`STRING_ARRAY` / `I18NSTRING`).
+@derive(Copy)
+pub struct StringArrayIter {
+    priv raw: [u8]
+    priv pos: u64
+    priv limit: u64
+    priv remaining: u32
+}
+
+@inline(always)
+pub fn StringArrayIter.empty() -> StringArrayIter {
+    StringArrayIter { raw: [], pos: 0u64, limit: 0u64, remaining: 0u32 }
+}
+
+@inline(always)
+pub fn StringArrayIter.len(it: StringArrayIter) -> u32 { it.remaining }
+
+@inline(always)
+pub fn StringArrayIter.next(mut it: StringArrayIter) -> Option<[u8]> from { it } {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    let start: u64 = it.pos
+    let .Some(nul_at) = find_nul(it.raw, start, it.limit) else {
+        it.remaining = 0u32
+        return .None
+    }
+    it.pos = nul_at + 1u64
+    it.remaining -= 1u32
+    .Some(it.raw[start..nul_at])
+}
+
+/// Zero-allocation iterator over big-endian `u16` elements (`INT16`).
+@derive(Copy)
+pub struct U16ArrayIter {
+    priv raw: [u8]
+    priv pos: u64
+    priv remaining: u32
+}
+
+@inline(always)
+pub fn U16ArrayIter.len(it: U16ArrayIter) -> u32 { it.remaining }
+
+@inline(always)
+pub fn U16ArrayIter.next(mut it: U16ArrayIter) -> Option<u16> {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    let v: u16 = std.bytes.load_u16_be(it.raw, it.pos)
+    it.pos += 2u64
+    it.remaining -= 1u32
+    .Some(v)
+}
+
+/// Zero-allocation iterator over big-endian `u32` elements (`INT32`).
+@derive(Copy)
+pub struct U32ArrayIter {
+    priv raw: [u8]
+    priv pos: u64
+    priv remaining: u32
+}
+
+@inline(always)
+pub fn U32ArrayIter.len(it: U32ArrayIter) -> u32 { it.remaining }
+
+@inline(always)
+pub fn U32ArrayIter.next(mut it: U32ArrayIter) -> Option<u32> {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    let v: u32 = std.bytes.load_u32_be(it.raw, it.pos)
+    it.pos += 4u64
+    it.remaining -= 1u32
+    .Some(v)
+}
+
+/// Zero-allocation iterator over big-endian `u64` elements (`INT64`).
+@derive(Copy)
+pub struct U64ArrayIter {
+    priv raw: [u8]
+    priv pos: u64
+    priv remaining: u32
+}
+
+@inline(always)
+pub fn U64ArrayIter.len(it: U64ArrayIter) -> u32 { it.remaining }
+
+@inline(always)
+pub fn U64ArrayIter.next(mut it: U64ArrayIter) -> Option<u64> {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    let v: u64 = std.bytes.load_u64_be(it.raw, it.pos)
+    it.pos += 8u64
+    it.remaining -= 1u32
+    .Some(v)
+}
+
+// ---------------------------------------------------------------------------
+// Typed Zero-Copy Tag Readers on HeaderView
+// ---------------------------------------------------------------------------
+
+/// Read a single NUL-terminated string tag (`STRING`, or length-1 `STRING_ARRAY` / `I18NSTRING`).
+@inline(always)
+pub fn HeaderView.get_string(h: HeaderView, tag: u32) -> [u8] from { h } fails { RpmError } {
+    let .Some(e) = h.find_entry(tag) else {
+        fail .TagNotFound { tag }
+    }
+    let ok_type: bool = match e.data_type {
+        .String => true,
+        .StringArray | .I18nString => e.count >= 1u32,
+        _ => false,
+    }
+    if !ok_type {
+        fail .UnexpectedTagType { tag, expected: 6u32, actual: e.data_type.to_u32() }
+    }
+    let start: u64 = h.store_offset + e.offset.to_u64()
+    let .Some(nul_at) = find_nul(h.raw, start, h.raw.len()) else {
+        fail .UnterminatedString { tag, offset: start }
+    }
+    h.raw[start..nul_at]
+}
+
+/// Read the first string of an `I18NSTRING` (or legacy `STRING`) tag without allocating.
+@inline(always)
+pub fn HeaderView.get_i18n_string(h: HeaderView, tag: u32) -> [u8] from { h } fails { RpmError } {
+    let .Some(e) = h.find_entry(tag) else {
+        fail .TagNotFound { tag }
+    }
+    let ok_type: bool = match e.data_type {
+        .I18nString => e.count >= 1u32,
+        .String => true,
+        _ => false,
+    }
+    if !ok_type {
+        fail .UnexpectedTagType { tag, expected: 9u32, actual: e.data_type.to_u32() }
+    }
+    let start: u64 = h.store_offset + e.offset.to_u64()
+    let .Some(nul_at) = find_nul(h.raw, start, h.raw.len()) else {
+        fail .UnterminatedString { tag, offset: start }
+    }
+    h.raw[start..nul_at]
+}
+
+/// Read a binary (`BIN`), `CHAR`, or `INT8` tag as a zero-copy byte slice.
+@inline(always)
+pub fn HeaderView.get_bytes(h: HeaderView, tag: u32) -> [u8] from { h } fails { RpmError } {
+    let .Some(e) = h.find_entry(tag) else {
+        fail .TagNotFound { tag }
+    }
+    match e.data_type {
+        .Bin | .Char | .Int8 => {
+            let start: u64 = h.store_offset + e.offset.to_u64()
+            h.raw[start..start + e.count.to_u64()]
+        },
+        _ => fail .UnexpectedTagType { tag, expected: 7u32, actual: e.data_type.to_u32() },
+    }
+}
+
+/// Read a single `CHAR` (`type == 1`) byte from `tag`.
+@inline(always)
+pub fn HeaderView.get_char(h: HeaderView, tag: u32) -> u8 fails { RpmError } {
+    let .Some(e) = h.find_entry(tag) else {
+        fail .TagNotFound { tag }
+    }
+    if e.data_type != .Char || e.count == 0u32 {
+        fail .UnexpectedTagType { tag, expected: 1u32, actual: e.data_type.to_u32() }
+    }
+    h.raw[h.store_offset + e.offset.to_u64()]
+}
+
+/// Read a single `INT8` (`type == 2`) byte from `tag`.
+@inline(always)
+pub fn HeaderView.get_u8(h: HeaderView, tag: u32) -> u8 fails { RpmError } {
+    let .Some(e) = h.find_entry(tag) else {
+        fail .TagNotFound { tag }
+    }
+    if e.data_type != .Int8 || e.count == 0u32 {
+        fail .UnexpectedTagType { tag, expected: 2u32, actual: e.data_type.to_u32() }
+    }
+    h.raw[h.store_offset + e.offset.to_u64()]
+}
+
+/// Read the first `INT16` value from `tag`.
+@inline(always)
+pub fn HeaderView.get_u16(h: HeaderView, tag: u32) -> u16 fails { RpmError } {
+    let .Some(e) = h.find_entry(tag) else {
+        fail .TagNotFound { tag }
+    }
+    if e.data_type != .Int16 || e.count == 0u32 {
+        fail .UnexpectedTagType { tag, expected: 3u32, actual: e.data_type.to_u32() }
+    }
+    std.bytes.load_u16_be(h.raw, h.store_offset + e.offset.to_u64())
+}
+
+/// Read the first `INT32` value from `tag`.
+@inline(always)
+pub fn HeaderView.get_u32(h: HeaderView, tag: u32) -> u32 fails { RpmError } {
+    let .Some(e) = h.find_entry(tag) else {
+        fail .TagNotFound { tag }
+    }
+    if e.data_type != .Int32 || e.count == 0u32 {
+        fail .UnexpectedTagType { tag, expected: 4u32, actual: e.data_type.to_u32() }
+    }
+    std.bytes.load_u32_be(h.raw, h.store_offset + e.offset.to_u64())
+}
+
+/// Read the first `INT64` value from `tag`.
+@inline(always)
+pub fn HeaderView.get_u64(h: HeaderView, tag: u32) -> u64 fails { RpmError } {
+    let .Some(e) = h.find_entry(tag) else {
+        fail .TagNotFound { tag }
+    }
+    if e.data_type != .Int64 || e.count == 0u32 {
+        fail .UnexpectedTagType { tag, expected: 5u32, actual: e.data_type.to_u32() }
+    }
+    std.bytes.load_u64_be(h.raw, h.store_offset + e.offset.to_u64())
+}
+
+/// Return a zero-alloc `StringArrayIter` for a `STRING_ARRAY`, `I18NSTRING`, or single `STRING` tag.
+@inline(always)
+pub fn HeaderView.iter_string_array(h: HeaderView, tag: u32) -> StringArrayIter from { h } fails { RpmError } {
+    let .Some(e) = h.find_entry(tag) else {
+        fail .TagNotFound { tag }
+    }
+    let count: u32 = match e.data_type {
+        .StringArray | .I18nString => e.count,
+        .String => 1u32,
+        _ => fail .UnexpectedTagType { tag, expected: 8u32, actual: e.data_type.to_u32() },
+    }
+    StringArrayIter {
+        raw: h.raw,
+        pos: h.store_offset + e.offset.to_u64(),
+        limit: h.raw.len(),
+        remaining: count,
+    }
+}
+
+/// Return a zero-alloc `U16ArrayIter` for an `INT16` tag.
+@inline(always)
+pub fn HeaderView.iter_u16_array(h: HeaderView, tag: u32) -> U16ArrayIter from { h } fails { RpmError } {
+    let .Some(e) = h.find_entry(tag) else {
+        fail .TagNotFound { tag }
+    }
+    if e.data_type != .Int16 {
+        fail .UnexpectedTagType { tag, expected: 3u32, actual: e.data_type.to_u32() }
+    }
+    U16ArrayIter {
+        raw: h.raw,
+        pos: h.store_offset + e.offset.to_u64(),
+        remaining: e.count,
+    }
+}
+
+/// Return a zero-alloc `U32ArrayIter` for an `INT32` tag.
+@inline(always)
+pub fn HeaderView.iter_u32_array(h: HeaderView, tag: u32) -> U32ArrayIter from { h } fails { RpmError } {
+    let .Some(e) = h.find_entry(tag) else {
+        fail .TagNotFound { tag }
+    }
+    if e.data_type != .Int32 {
+        fail .UnexpectedTagType { tag, expected: 4u32, actual: e.data_type.to_u32() }
+    }
+    U32ArrayIter {
+        raw: h.raw,
+        pos: h.store_offset + e.offset.to_u64(),
+        remaining: e.count,
+    }
+}
+
+/// Return a zero-alloc `U64ArrayIter` for an `INT64` tag.
+@inline(always)
+pub fn HeaderView.iter_u64_array(h: HeaderView, tag: u32) -> U64ArrayIter from { h } fails { RpmError } {
+    let .Some(e) = h.find_entry(tag) else {
+        fail .TagNotFound { tag }
+    }
+    if e.data_type != .Int64 {
+        fail .UnexpectedTagType { tag, expected: 5u32, actual: e.data_type.to_u32() }
+    }
+    U64ArrayIter {
+        raw: h.raw,
+        pos: h.store_offset + e.offset.to_u64(),
+        remaining: e.count,
+    }
+}

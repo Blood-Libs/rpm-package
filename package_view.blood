@@ -1,0 +1,1043 @@
+/// Zero-allocation RPM v3 / v4 package view (`RpmPackageView`) plus zero-copy
+/// streaming iterators for file entries (`FileEntryIter`), dependencies (`DependencyIter`),
+/// and changelogs (`ChangelogIter`).
+///
+/// Every view and iterator derives `Copy` and borrows directly from the package `[u8]`
+/// buffer with `@budget(max_heap_allocs: 0)`.
+namespace rpm_package
+
+/// Segment byte offsets within an RPM file (`Lead`, `Signature Header`, `Main Header`, `Payload`).
+@derive(Copy, Eq, Show)
+pub struct PackageSegmentOffsets {
+    pub lead: u64
+    pub signature_header: u64
+    pub signature_padding: u64
+    pub header: u64
+    pub payload: u64
+}
+
+/// Zero-copy, fully validated view of a complete Linux RPM v3 / v4 package.
+@derive(Copy, Eq)
+pub struct RpmPackageView {
+    pub raw: [u8]
+    pub lead: Lead
+    pub signature: HeaderView
+    pub header: HeaderView
+    pub header_offset: u64
+    pub payload_offset: u64
+}
+
+/// Parse and validate an RPM v3 / v4 package buffer in zero heap allocations:
+/// Lead (96B) -> Signature Header (+ 0..7B 8-byte alignment padding) -> Main Header -> Payload slice.
+pub fn RpmPackageView.parse(data: [u8]) -> RpmPackageView from { data } fails { RpmError } {
+    let lead: Lead = Lead.parse(data)?
+    let sig: HeaderView = HeaderView.parse(data[LEAD_SIZE..data.len()], true)?
+    let sig_padded: u64 = sig.padded_len()
+    let header_offset: u64 = checked_add_u64(LEAD_SIZE, sig_padded)?
+    if header_offset > data.len() {
+        fail .Truncated { needed: header_offset, available: data.len() }
+    }
+    let hdr: HeaderView = HeaderView.parse(data[header_offset..data.len()], false)?
+    let payload_offset: u64 = checked_add_u64(header_offset, hdr.byte_len())?
+    RpmPackageView {
+        raw: data,
+        lead,
+        signature: sig,
+        header: hdr,
+        header_offset,
+        payload_offset,
+    }
+}
+
+/// Return the computed byte segment offsets of `pkg`.
+@inline(always)
+pub fn RpmPackageView.segment_offsets(pkg: RpmPackageView) -> PackageSegmentOffsets {
+    PackageSegmentOffsets {
+        lead: 0u64,
+        signature_header: LEAD_SIZE,
+        signature_padding: pkg.signature.padding_len(),
+        header: pkg.header_offset,
+        payload: pkg.payload_offset,
+    }
+}
+
+/// Borrow the zero-copy Lead `name` string (NUL-trimmed, up to 66 bytes).
+@inline(always)
+pub fn RpmPackageView.lead_name(pkg: RpmPackageView) -> [u8] from { pkg } {
+    trim_nul_slice(pkg.raw[10u64..76u64])
+}
+
+/// Borrow the raw (compressed or uncompressed) payload slice following the Main Header.
+@inline(always)
+pub fn RpmPackageView.payload(pkg: RpmPackageView) -> [u8] from { pkg } {
+    pkg.raw[pkg.payload_offset..pkg.raw.len()]
+}
+
+// ---------------------------------------------------------------------------
+// Core Package Metadata Accessors (Zero-Copy)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn RpmPackageView.name(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.header.get_string(TAG_NAME)?
+}
+
+@inline(always)
+pub fn RpmPackageView.version(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.header.get_string(TAG_VERSION)?
+}
+
+@inline(always)
+pub fn RpmPackageView.release(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.header.get_string(TAG_RELEASE)?
+}
+
+/// Package epoch (`RPMTAG_EPOCH`), failing with `TagNotFound` if absent.
+@inline(always)
+pub fn RpmPackageView.epoch(pkg: RpmPackageView) -> u32 fails { RpmError } {
+    pkg.header.get_u32(TAG_EPOCH)?
+}
+
+/// Package epoch (`RPMTAG_EPOCH`), defaulting to `0` when absent (standard RPM semantics).
+@inline(always)
+pub fn RpmPackageView.epoch_or_zero(pkg: RpmPackageView) -> u32 fails { RpmError } {
+    let .Some(e) = pkg.header.find_entry(TAG_EPOCH) else {
+        return 0u32
+    }
+    if e.data_type != .Int32 || e.count == 0u32 {
+        fail .UnexpectedTagType { tag: TAG_EPOCH, expected: 4u32, actual: e.data_type.to_u32() }
+    }
+    std.bytes.load_u32_be(pkg.header.raw, pkg.header.store_offset + e.offset.to_u64())
+}
+
+@inline(always)
+pub fn RpmPackageView.summary(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.header.get_i18n_string(TAG_SUMMARY)?
+}
+
+@inline(always)
+pub fn RpmPackageView.description(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.header.get_i18n_string(TAG_DESCRIPTION)?
+}
+
+@inline(always)
+pub fn RpmPackageView.license(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.header.get_string(TAG_LICENSE)?
+}
+
+@inline(always)
+pub fn RpmPackageView.group(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.header.get_i18n_string(TAG_GROUP)?
+}
+
+@inline(always)
+pub fn RpmPackageView.arch(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.header.get_string(TAG_ARCH)?
+}
+
+@inline(always)
+pub fn RpmPackageView.os(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.header.get_string(TAG_OS)?
+}
+
+@inline(always)
+pub fn RpmPackageView.vendor(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.header.get_string(TAG_VENDOR)?
+}
+
+@inline(always)
+pub fn RpmPackageView.packager(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.header.get_string(TAG_PACKAGER)?
+}
+
+@inline(always)
+pub fn RpmPackageView.url(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.header.get_string(TAG_URL)?
+}
+
+@inline(always)
+pub fn RpmPackageView.source_rpm(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.header.get_string(TAG_SOURCERPM)?
+}
+
+@inline(always)
+pub fn RpmPackageView.build_host(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.header.get_string(TAG_BUILDHOST)?
+}
+
+@inline(always)
+pub fn RpmPackageView.build_time(pkg: RpmPackageView) -> u64 fails { RpmError } {
+    pkg.header.get_u32(TAG_BUILDTIME)?.to_u64()
+}
+
+/// Total installed size in bytes (`RPMTAG_LONGSIZE` if present, else `RPMTAG_SIZE`).
+@inline(always)
+pub fn RpmPackageView.installed_size(pkg: RpmPackageView) -> u64 fails { RpmError } {
+    if pkg.header.has_tag(TAG_LONGSIZE) {
+        pkg.header.get_u64(TAG_LONGSIZE)?
+    } else {
+        pkg.header.get_u32(TAG_SIZE)?.to_u64()
+    }
+}
+
+@inline(always)
+pub fn RpmPackageView.payload_format(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.header.get_string(TAG_PAYLOADFORMAT)?
+}
+
+@inline(always)
+pub fn RpmPackageView.payload_compressor(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.header.get_string(TAG_PAYLOADCOMPRESSOR)?
+}
+
+@inline(always)
+pub fn RpmPackageView.payload_flags(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.header.get_string(TAG_PAYLOADFLAGS)?
+}
+
+/// True if this is a source RPM (`RPMTAG_SOURCEPACKAGE` present, or absent `SOURCERPM` with `[""]` dir).
+pub fn RpmPackageView.is_source_package(pkg: RpmPackageView) -> bool {
+    if pkg.header.has_tag(TAG_SOURCEPACKAGE) {
+        return true
+    }
+    if pkg.header.has_tag(TAG_SOURCERPM) {
+        return false
+    }
+    let dir_it_res: Option<StringArrayIter> = match pkg.header.find_entry(TAG_DIRNAMES) {
+        .Some(e) => if e.data_type == .StringArray && e.count == 1u32 {
+            let start: u64 = pkg.header.store_offset + e.offset.to_u64()
+            .Some(StringArrayIter {
+                raw: pkg.header.raw,
+                pos: start,
+                limit: pkg.header.raw.len(),
+                remaining: 1u32,
+            })
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+    if dir_it_res is .Some(it0) {
+        let it: StringArrayIter = it0
+        if it.next() is .Some(d0) {
+            return d0.len() == 0u64
+        }
+    }
+    false
+}
+
+/// Signature Header combined Header+Payload size (`SIGTAG_LONGSIZE` or `SIGTAG_SIZE`).
+@inline(always)
+pub fn RpmPackageView.sig_size(pkg: RpmPackageView) -> u64 fails { RpmError } {
+    if pkg.signature.has_tag(SIGTAG_LONGSIZE) {
+        pkg.signature.get_u64(SIGTAG_LONGSIZE)?
+    } else {
+        pkg.signature.get_u32(SIGTAG_SIZE)?.to_u64()
+    }
+}
+
+/// Signature Header uncompressed archive size (`SIGTAG_LONGARCHIVESIZE` or `SIGTAG_PAYLOADSIZE`).
+@inline(always)
+pub fn RpmPackageView.sig_payload_size(pkg: RpmPackageView) -> u64 fails { RpmError } {
+    if pkg.signature.has_tag(SIGTAG_LONGARCHIVESIZE) {
+        pkg.signature.get_u64(SIGTAG_LONGARCHIVESIZE)?
+    } else {
+        pkg.signature.get_u32(SIGTAG_PAYLOADSIZE)?.to_u64()
+    }
+}
+
+@inline(always)
+pub fn RpmPackageView.sig_sha256(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.signature.get_string(SIGTAG_SHA256)?
+}
+
+@inline(always)
+pub fn RpmPackageView.sig_sha1(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.signature.get_string(SIGTAG_SHA1)?
+}
+
+@inline(always)
+pub fn RpmPackageView.sig_md5(pkg: RpmPackageView) -> [u8] from { pkg } fails { RpmError } {
+    pkg.signature.get_bytes(SIGTAG_MD5)?
+}
+
+/// File digest algorithm declared in `RPMTAG_FILEDIGESTALGO` (defaults to `Md5` if absent).
+@inline(always)
+pub fn RpmPackageView.file_digest_algorithm(pkg: RpmPackageView) -> DigestAlgorithm fails { RpmError } {
+    let .Some(e) = pkg.header.find_entry(TAG_FILEDIGESTALGO) else {
+        return .Md5
+    }
+    if e.data_type != .Int32 || e.count == 0u32 {
+        fail .UnexpectedTagType {
+            tag: TAG_FILEDIGESTALGO,
+            expected: 4u32,
+            actual: e.data_type.to_u32(),
+        }
+    }
+    let raw_algo: u32 = std.bytes.load_u32_be(pkg.header.raw, pkg.header.store_offset + e.offset.to_u64())
+    let .Some(algo) = DigestAlgorithm.from_u32(raw_algo) else {
+        fail .UnknownDigestAlgorithm { raw_algo }
+    }
+    algo
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc File List Iterator (`FileEntryView` & `FileEntryIter`)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a single file entry reconstructed from RPM parallel file tag arrays.
+@derive(Copy, Eq)
+pub struct FileEntryView {
+    pub dir: [u8]
+    pub basename: [u8]
+    pub size: u64
+    pub mode: FileMode
+    pub mtime: u32
+    pub flags: FileFlags
+    pub rdev: u16
+    pub digest: [u8]
+    pub digest_algo: DigestAlgorithm
+    pub linkto: [u8]
+    pub user: [u8]
+    pub group: [u8]
+}
+
+/// Zero-allocation streaming iterator over all files declared in an RPM Main Header.
+///
+/// Locates all parallel file tag arrays in a single pass over the header index table
+/// and caches the most recently resolved `DIRNAMES` entry for O(1) amortized directory
+/// lookups without allocating a `Vec`.
+@derive(Copy)
+pub struct FileEntryIter {
+    priv raw: [u8]
+    priv limit: u64
+    priv count: u32
+    priv index: u32
+    priv digest_algo: DigestAlgorithm
+
+    priv basenames_pos: u64
+    priv dirnames_start: u64
+    priv dirnames_count: u32
+    priv dirindexes_off: u64
+
+    priv sizes_off: u64
+    priv is_long_sizes: bool
+    priv modes_off: u64
+    priv mtimes_off: u64
+    priv has_mtimes: bool
+    priv flags_off: u64
+    priv has_flags: bool
+    priv rdevs_off: u64
+    priv has_rdevs: bool
+
+    priv digests_pos: u64
+    priv has_digests: bool
+    priv links_pos: u64
+    priv has_links: bool
+    priv users_pos: u64
+    priv has_users: bool
+    priv groups_pos: u64
+    priv has_groups: bool
+
+    // O(1) sequential directory lookup cache
+    priv cached_dir_idx: u32
+    priv cached_dir_start: u64
+    priv cached_dir_end: u64
+}
+
+@inline(always)
+priv fn empty_file_iter() -> FileEntryIter {
+    FileEntryIter {
+        raw: [],
+        limit: 0u64,
+        count: 0u32,
+        index: 0u32,
+        digest_algo: .Md5,
+        basenames_pos: 0u64,
+        dirnames_start: 0u64,
+        dirnames_count: 0u32,
+        dirindexes_off: 0u64,
+        sizes_off: 0u64,
+        is_long_sizes: false,
+        modes_off: 0u64,
+        mtimes_off: 0u64,
+        has_mtimes: false,
+        flags_off: 0u64,
+        has_flags: false,
+        rdevs_off: 0u64,
+        has_rdevs: false,
+        digests_pos: 0u64,
+        has_digests: false,
+        links_pos: 0u64,
+        has_links: false,
+        users_pos: 0u64,
+        has_users: false,
+        groups_pos: 0u64,
+        has_groups: false,
+        cached_dir_idx: 0xFFFF_FFFFu32,
+        cached_dir_start: 0u64,
+        cached_dir_end: 0u64,
+    }
+}
+
+/// Helper to locate one NUL-terminated string starting at `pos` inside `raw[..limit]`
+/// and return `(span, next_pos)` without borrowing `raw`.
+@inline(always)
+priv fn read_next_nul_span(raw: [u8], pos: u64, limit: u64) -> (ByteSpan, u64) {
+    let .Some(nul_at) = find_nul(raw, pos, limit) else {
+        return (ByteSpan.empty(), limit)
+    }
+    (ByteSpan.new(pos, nul_at - pos), nul_at + 1u64)
+}
+
+/// Construct a zero-allocation `FileEntryIter` from a `HeaderView` in a single index scan.
+pub fn HeaderView.files(h: HeaderView) -> FileEntryIter from { h } fails { RpmError } {
+    let has_basenames: bool = false
+    let basenames_off: u64 = 0u64
+    let basenames_cnt: u32 = 0u32
+
+    let has_dirnames: bool = false
+    let dirnames_off: u64 = 0u64
+    let dirnames_cnt: u32 = 0u32
+
+    let has_dirindexes: bool = false
+    let dirindexes_off: u64 = 0u64
+    let dirindexes_cnt: u32 = 0u32
+
+    let has_modes: bool = false
+    let modes_off: u64 = 0u64
+    let modes_cnt: u32 = 0u32
+
+    let has_sizes: bool = false
+    let sizes_off: u64 = 0u64
+    let sizes_cnt: u32 = 0u32
+    let has_long_sizes: bool = false
+    let long_sizes_off: u64 = 0u64
+    let long_sizes_cnt: u32 = 0u32
+
+    let has_mtimes: bool = false
+    let mtimes_off: u64 = 0u64
+    let mtimes_cnt: u32 = 0u32
+
+    let has_flags: bool = false
+    let flags_off: u64 = 0u64
+    let flags_cnt: u32 = 0u32
+
+    let has_rdevs: bool = false
+    let rdevs_off: u64 = 0u64
+    let rdevs_cnt: u32 = 0u32
+
+    let has_digests: bool = false
+    let digests_off: u64 = 0u64
+    let digests_cnt: u32 = 0u32
+
+    let has_links: bool = false
+    let links_off: u64 = 0u64
+    let links_cnt: u32 = 0u32
+
+    let has_users: bool = false
+    let users_off: u64 = 0u64
+    let users_cnt: u32 = 0u32
+
+    let has_groups: bool = false
+    let groups_off: u64 = 0u64
+    let groups_cnt: u32 = 0u32
+
+    let digest_algo: DigestAlgorithm = .Md5
+
+    // Single pass over the index table resolves every file tag simultaneously.
+    let i: u64 = 0u64
+    let n: u64 = h.index_count.to_u64()
+    while i < n {
+        let at: u64 = INDEX_HEADER_SIZE + i * INDEX_ENTRY_SIZE
+        let tag: u32 = std.bytes.load_u32_be(h.raw, at)
+        let raw_type: u32 = std.bytes.load_u32_be(h.raw, at + 4u64)
+        let off_abs: u64 = h.store_offset + std.bytes.load_u32_be(h.raw, at + 8u64).to_u64()
+        let cnt: u32 = std.bytes.load_u32_be(h.raw, at + 12u64)
+
+        if tag == TAG_BASENAMES {
+            if raw_type != 8u32 && raw_type != 6u32 {
+                fail .UnexpectedTagType { tag, expected: 8u32, actual: raw_type }
+            }
+            has_basenames = true
+            basenames_off = off_abs
+            basenames_cnt = if raw_type == 6u32 { 1u32 } else { cnt }
+        } else if tag == TAG_DIRNAMES {
+            if raw_type != 8u32 && raw_type != 6u32 {
+                fail .UnexpectedTagType { tag, expected: 8u32, actual: raw_type }
+            }
+            has_dirnames = true
+            dirnames_off = off_abs
+            dirnames_cnt = if raw_type == 6u32 { 1u32 } else { cnt }
+        } else if tag == TAG_DIRINDEXES {
+            if raw_type != 4u32 {
+                fail .UnexpectedTagType { tag, expected: 4u32, actual: raw_type }
+            }
+            has_dirindexes = true
+            dirindexes_off = off_abs
+            dirindexes_cnt = cnt
+        } else if tag == TAG_FILEMODES {
+            if raw_type != 3u32 {
+                fail .UnexpectedTagType { tag, expected: 3u32, actual: raw_type }
+            }
+            has_modes = true
+            modes_off = off_abs
+            modes_cnt = cnt
+        } else if tag == TAG_FILESIZES {
+            if raw_type != 4u32 {
+                fail .UnexpectedTagType { tag, expected: 4u32, actual: raw_type }
+            }
+            has_sizes = true
+            sizes_off = off_abs
+            sizes_cnt = cnt
+        } else if tag == TAG_LONGFILESIZES {
+            if raw_type != 5u32 {
+                fail .UnexpectedTagType { tag, expected: 5u32, actual: raw_type }
+            }
+            has_long_sizes = true
+            long_sizes_off = off_abs
+            long_sizes_cnt = cnt
+        } else if tag == TAG_FILEMTIMES {
+            if raw_type != 4u32 {
+                fail .UnexpectedTagType { tag, expected: 4u32, actual: raw_type }
+            }
+            has_mtimes = true
+            mtimes_off = off_abs
+            mtimes_cnt = cnt
+        } else if tag == TAG_FILEFLAGS {
+            if raw_type != 4u32 {
+                fail .UnexpectedTagType { tag, expected: 4u32, actual: raw_type }
+            }
+            has_flags = true
+            flags_off = off_abs
+            flags_cnt = cnt
+        } else if tag == TAG_FILERDEVS {
+            if raw_type != 3u32 {
+                fail .UnexpectedTagType { tag, expected: 3u32, actual: raw_type }
+            }
+            has_rdevs = true
+            rdevs_off = off_abs
+            rdevs_cnt = cnt
+        } else if tag == TAG_FILEDIGESTS {
+            if raw_type != 8u32 && raw_type != 6u32 {
+                fail .UnexpectedTagType { tag, expected: 8u32, actual: raw_type }
+            }
+            has_digests = true
+            digests_off = off_abs
+            digests_cnt = if raw_type == 6u32 { 1u32 } else { cnt }
+        } else if tag == TAG_FILELINKTOS {
+            if raw_type != 8u32 && raw_type != 6u32 {
+                fail .UnexpectedTagType { tag, expected: 8u32, actual: raw_type }
+            }
+            has_links = true
+            links_off = off_abs
+            links_cnt = if raw_type == 6u32 { 1u32 } else { cnt }
+        } else if tag == TAG_FILEUSERNAME {
+            if raw_type != 8u32 && raw_type != 6u32 {
+                fail .UnexpectedTagType { tag, expected: 8u32, actual: raw_type }
+            }
+            has_users = true
+            users_off = off_abs
+            users_cnt = if raw_type == 6u32 { 1u32 } else { cnt }
+        } else if tag == TAG_FILEGROUPNAME {
+            if raw_type != 8u32 && raw_type != 6u32 {
+                fail .UnexpectedTagType { tag, expected: 8u32, actual: raw_type }
+            }
+            has_groups = true
+            groups_off = off_abs
+            groups_cnt = if raw_type == 6u32 { 1u32 } else { cnt }
+        } else if tag == TAG_FILEDIGESTALGO {
+            if raw_type != 4u32 || cnt == 0u32 {
+                fail .UnexpectedTagType { tag, expected: 4u32, actual: raw_type }
+            }
+            let raw_algo: u32 = std.bytes.load_u32_be(h.raw, off_abs)
+            let .Some(algo) = DigestAlgorithm.from_u32(raw_algo) else {
+                fail .UnknownDigestAlgorithm { raw_algo }
+            }
+            digest_algo = algo
+        }
+        i += 1u64
+    }
+
+    if !has_basenames && !has_dirnames && !has_dirindexes && !has_modes {
+        return empty_file_iter()
+    }
+    if !has_basenames {
+        fail .TagNotFound { tag: TAG_BASENAMES }
+    }
+    if !has_dirnames {
+        fail .TagNotFound { tag: TAG_DIRNAMES }
+    }
+    if !has_dirindexes {
+        fail .TagNotFound { tag: TAG_DIRINDEXES }
+    }
+    if !has_modes {
+        fail .TagNotFound { tag: TAG_FILEMODES }
+    }
+
+    let eff_long: bool = has_long_sizes
+    let eff_sizes_off: u64 = if eff_long { long_sizes_off } else { sizes_off }
+    let eff_sizes_cnt: u32 = if eff_long { long_sizes_cnt } else { sizes_cnt }
+    if !has_long_sizes && !has_sizes {
+        fail .TagNotFound { tag: TAG_FILESIZES }
+    }
+
+    let n_files: u32 = basenames_cnt
+    if dirindexes_cnt != n_files
+        || modes_cnt != n_files
+        || eff_sizes_cnt != n_files
+        || (has_mtimes && mtimes_cnt != n_files)
+        || (has_flags && flags_cnt != n_files)
+        || (has_rdevs && rdevs_cnt != n_files)
+        || (has_digests && digests_cnt != n_files)
+        || (has_links && links_cnt != n_files)
+        || (has_users && users_cnt != n_files)
+        || (has_groups && groups_cnt != n_files)
+    {
+        fail .InconsistentTagArrayLengths
+    }
+
+    FileEntryIter {
+        raw: h.raw,
+        limit: h.raw.len(),
+        count: n_files,
+        index: 0u32,
+        digest_algo,
+        basenames_pos: basenames_off,
+        dirnames_start: dirnames_off,
+        dirnames_count: dirnames_cnt,
+        dirindexes_off,
+        sizes_off: eff_sizes_off,
+        is_long_sizes: eff_long,
+        modes_off,
+        mtimes_off,
+        has_mtimes,
+        flags_off,
+        has_flags,
+        rdevs_off,
+        has_rdevs,
+        digests_pos: digests_off,
+        has_digests,
+        links_pos: links_off,
+        has_links,
+        users_pos: users_off,
+        has_users,
+        groups_pos: groups_off,
+        has_groups,
+        cached_dir_idx: 0xFFFF_FFFFu32,
+        cached_dir_start: 0u64,
+        cached_dir_end: 0u64,
+    }
+}
+
+/// Convenience helper: iterate over all file entries of `pkg` with zero heap allocations.
+@inline(always)
+pub fn RpmPackageView.files(pkg: RpmPackageView) -> FileEntryIter from { pkg } fails { RpmError } {
+    pkg.header.files()?
+}
+
+/// Remaining unread file entry count.
+@inline(always)
+pub fn FileEntryIter.len(it: FileEntryIter) -> u32 {
+    it.count - it.index
+}
+
+/// Resolve `dir_idx` inside `DIRNAMES` using the cached sequential cursor (zero alloc).
+priv fn FileEntryIter.resolve_dir_span(mut it: FileEntryIter, dir_idx: u32) -> ByteSpan fails { RpmError } {
+    if dir_idx >= it.dirnames_count {
+        fail .InvalidDirIndex { index: dir_idx, dir_count: it.dirnames_count }
+    }
+    if dir_idx == it.cached_dir_idx {
+        return ByteSpan.new(it.cached_dir_start, it.cached_dir_end - it.cached_dir_start)
+    }
+    let cur_idx: u32 = 0u32
+    let pos: u64 = it.dirnames_start
+    if it.cached_dir_idx != 0xFFFF_FFFFu32 && dir_idx > it.cached_dir_idx {
+        cur_idx = it.cached_dir_idx + 1u32
+        pos = it.cached_dir_end + 1u64
+    }
+    while cur_idx < dir_idx {
+        let .Some(nul_at) = find_nul(it.raw, pos, it.limit) else {
+            fail .UnterminatedString { tag: TAG_DIRNAMES, offset: pos }
+        }
+        pos = nul_at + 1u64
+        cur_idx += 1u32
+    }
+    let .Some(end_nul) = find_nul(it.raw, pos, it.limit) else {
+        fail .UnterminatedString { tag: TAG_DIRNAMES, offset: pos }
+    }
+    it.cached_dir_idx = dir_idx
+    it.cached_dir_start = pos
+    it.cached_dir_end = end_nul
+    ByteSpan.new(pos, end_nul - pos)
+}
+
+/// Yield the next validated zero-copy `FileEntryView`, or `.None` at end.
+pub fn FileEntryIter.next(mut it: FileEntryIter) -> Option<FileEntryView> from { it } fails { RpmError } {
+    if it.index >= it.count {
+        return .None
+    }
+    let idx: u32 = it.index
+    let idx_u64: u64 = idx.to_u64()
+
+    let dir_idx: u32 = std.bytes.load_u32_be(it.raw, it.dirindexes_off + idx_u64 * 4u64)
+    let dir_span: ByteSpan = it.resolve_dir_span(dir_idx)?
+
+    let (base_span, next_base): (ByteSpan, u64) = read_next_nul_span(it.raw, it.basenames_pos, it.limit)
+    it.basenames_pos = next_base
+
+    let size: u64 = if it.is_long_sizes {
+        std.bytes.load_u64_be(it.raw, it.sizes_off + idx_u64 * 8u64)
+    } else {
+        std.bytes.load_u32_be(it.raw, it.sizes_off + idx_u64 * 4u64).to_u64()
+    }
+    let mode: FileMode = FileMode.from_raw(std.bytes.load_u16_be(it.raw, it.modes_off + idx_u64 * 2u64))
+    let mtime: u32 = if it.has_mtimes {
+        std.bytes.load_u32_be(it.raw, it.mtimes_off + idx_u64 * 4u64)
+    } else {
+        0u32
+    }
+    let flags: FileFlags = if it.has_flags {
+        FileFlags.from_raw(std.bytes.load_u32_be(it.raw, it.flags_off + idx_u64 * 4u64))
+    } else {
+        FileFlags.from_raw(0u32)
+    }
+    let rdev: u16 = if it.has_rdevs {
+        std.bytes.load_u16_be(it.raw, it.rdevs_off + idx_u64 * 2u64)
+    } else {
+        0u16
+    }
+
+    let digest_span: ByteSpan = ByteSpan.empty()
+    if it.has_digests {
+        let (dg_span, next_dg): (ByteSpan, u64) = read_next_nul_span(it.raw, it.digests_pos, it.limit)
+        it.digests_pos = next_dg
+        if dg_span.len > 0u64 {
+            let expected: u64 = it.digest_algo.hex_len()
+            if dg_span.len != expected {
+                fail .InvalidDigestLength {
+                    algo: it.digest_algo.to_u32(),
+                    expected,
+                    actual: dg_span.len,
+                }
+            }
+        }
+        digest_span = dg_span
+    }
+
+    let link_span: ByteSpan = ByteSpan.empty()
+    if it.has_links {
+        let (lnk_span, next_lnk): (ByteSpan, u64) = read_next_nul_span(it.raw, it.links_pos, it.limit)
+        it.links_pos = next_lnk
+        if mode.file_type() == .SymbolicLink {
+            if lnk_span.len == 0u64 {
+                fail .EmptySymlinkTarget { index: idx }
+            }
+            if size != lnk_span.len {
+                fail .SymlinkSizeMismatch { index: idx, declared: size, target_len: lnk_span.len }
+            }
+            link_span = lnk_span
+        }
+    }
+
+    let user_span: ByteSpan = ByteSpan.empty()
+    if it.has_users {
+        let (u_span, next_u): (ByteSpan, u64) = read_next_nul_span(it.raw, it.users_pos, it.limit)
+        it.users_pos = next_u
+        user_span = u_span
+    }
+
+    let group_span: ByteSpan = ByteSpan.empty()
+    if it.has_groups {
+        let (g_span, next_g): (ByteSpan, u64) = read_next_nul_span(it.raw, it.groups_pos, it.limit)
+        it.groups_pos = next_g
+        group_span = g_span
+    }
+
+    it.index = idx + 1u32
+    .Some(FileEntryView {
+        dir: dir_span.slice(it.raw),
+        basename: base_span.slice(it.raw),
+        size,
+        mode,
+        mtime,
+        flags,
+        rdev,
+        digest: digest_span.slice(it.raw),
+        digest_algo: it.digest_algo,
+        linkto: link_span.slice(it.raw),
+        user: user_span.slice(it.raw),
+        group: group_span.slice(it.raw),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Dependency Iterator (`DependencyView` & `DependencyIter`)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a single RPM dependency triple (`name`, `version`, `flags`).
+@derive(Copy, Eq)
+pub struct DependencyView {
+    pub name: [u8]
+    pub version: [u8]
+    pub flags: DependencyFlags
+}
+
+/// Zero-allocation streaming iterator over a dependency family
+/// (`Requires`, `Provides`, `Conflicts`, `Obsoletes`, `Recommends`, `Suggests`, `Enhances`, `Supplements`).
+@derive(Copy)
+pub struct DependencyIter {
+    priv raw: [u8]
+    priv limit: u64
+    priv names_pos: u64
+    priv versions_pos: u64
+    priv flags_off: u64
+    priv count: u32
+    priv index: u32
+}
+
+/// Construct a zero-allocation `DependencyIter` for the specified triple of tags.
+/// Returns an empty iterator if all three tags are absent.
+pub fn HeaderView.dependencies(
+    h: HeaderView,
+    names_tag: u32,
+    flags_tag: u32,
+    versions_tag: u32,
+) -> DependencyIter from { h } fails { RpmError } {
+    let ne: Option<IndexEntry> = h.find_entry(names_tag)
+    let fe: Option<IndexEntry> = h.find_entry(flags_tag)
+    let ve: Option<IndexEntry> = h.find_entry(versions_tag)
+
+    if ne is .None && fe is .None && ve is .None {
+        return DependencyIter {
+            raw: [],
+            limit: 0u64,
+            names_pos: 0u64,
+            versions_pos: 0u64,
+            flags_off: 0u64,
+            count: 0u32,
+            index: 0u32,
+        }
+    }
+    let .Some(n_ent) = ne else { fail .TagNotFound { tag: names_tag } }
+    let .Some(f_ent) = fe else { fail .TagNotFound { tag: flags_tag } }
+    let .Some(v_ent) = ve else { fail .TagNotFound { tag: versions_tag } }
+
+    let n_cnt: u32 = match n_ent.data_type {
+        .StringArray => n_ent.count,
+        .String => 1u32,
+        _ => fail .UnexpectedTagType {
+            tag: names_tag,
+            expected: 8u32,
+            actual: n_ent.data_type.to_u32(),
+        },
+    }
+    if f_ent.data_type != .Int32 {
+        fail .UnexpectedTagType {
+            tag: flags_tag,
+            expected: 4u32,
+            actual: f_ent.data_type.to_u32(),
+        }
+    }
+    let v_cnt: u32 = match v_ent.data_type {
+        .StringArray => v_ent.count,
+        .String => 1u32,
+        _ => fail .UnexpectedTagType {
+            tag: versions_tag,
+            expected: 8u32,
+            actual: v_ent.data_type.to_u32(),
+        },
+    }
+
+    // Match rpm-rs multizip min-count semantics while requiring exact lengths when strict.
+    let count: u32 = n_cnt
+    if f_ent.count < count { count = f_ent.count }
+    if v_cnt < count { count = v_cnt }
+
+    DependencyIter {
+        raw: h.raw,
+        limit: h.raw.len(),
+        names_pos: h.store_offset + n_ent.offset.to_u64(),
+        versions_pos: h.store_offset + v_ent.offset.to_u64(),
+        flags_off: h.store_offset + f_ent.offset.to_u64(),
+        count,
+        index: 0u32,
+    }
+}
+
+@inline(always)
+pub fn DependencyIter.len(it: DependencyIter) -> u32 {
+    it.count - it.index
+}
+
+@inline(always)
+pub fn DependencyIter.next(mut it: DependencyIter) -> Option<DependencyView> from { it } {
+    if it.index >= it.count {
+        return .None
+    }
+    let (name_span, next_n): (ByteSpan, u64) = read_next_nul_span(it.raw, it.names_pos, it.limit)
+    let (ver_span, next_v): (ByteSpan, u64) = read_next_nul_span(it.raw, it.versions_pos, it.limit)
+    let raw_flags: u32 = std.bytes.load_u32_be(it.raw, it.flags_off + it.index.to_u64() * 4u64)
+    it.names_pos = next_n
+    it.versions_pos = next_v
+    it.index += 1u32
+    .Some(DependencyView {
+        name: name_span.slice(it.raw),
+        version: ver_span.slice(it.raw),
+        flags: DependencyFlags.from_raw(raw_flags),
+    })
+}
+
+@inline(always)
+pub fn RpmPackageView.requires(pkg: RpmPackageView) -> DependencyIter from { pkg } fails { RpmError } {
+    pkg.header.dependencies(TAG_REQUIRENAME, TAG_REQUIREFLAGS, TAG_REQUIREVERSION)?
+}
+
+@inline(always)
+pub fn RpmPackageView.provides(pkg: RpmPackageView) -> DependencyIter from { pkg } fails { RpmError } {
+    pkg.header.dependencies(TAG_PROVIDENAME, TAG_PROVIDEFLAGS, TAG_PROVIDEVERSION)?
+}
+
+@inline(always)
+pub fn RpmPackageView.conflicts(pkg: RpmPackageView) -> DependencyIter from { pkg } fails { RpmError } {
+    pkg.header.dependencies(TAG_CONFLICTNAME, TAG_CONFLICTFLAGS, TAG_CONFLICTVERSION)?
+}
+
+@inline(always)
+pub fn RpmPackageView.obsoletes(pkg: RpmPackageView) -> DependencyIter from { pkg } fails { RpmError } {
+    pkg.header.dependencies(TAG_OBSOLETENAME, TAG_OBSOLETEFLAGS, TAG_OBSOLETEVERSION)?
+}
+
+@inline(always)
+pub fn RpmPackageView.recommends(pkg: RpmPackageView) -> DependencyIter from { pkg } fails { RpmError } {
+    pkg.header.dependencies(TAG_RECOMMENDNAME, TAG_RECOMMENDFLAGS, TAG_RECOMMENDVERSION)?
+}
+
+@inline(always)
+pub fn RpmPackageView.suggests(pkg: RpmPackageView) -> DependencyIter from { pkg } fails { RpmError } {
+    pkg.header.dependencies(TAG_SUGGESTNAME, TAG_SUGGESTFLAGS, TAG_SUGGESTVERSION)?
+}
+
+@inline(always)
+pub fn RpmPackageView.enhances(pkg: RpmPackageView) -> DependencyIter from { pkg } fails { RpmError } {
+    pkg.header.dependencies(TAG_ENHANCENAME, TAG_ENHANCEFLAGS, TAG_ENHANCEVERSION)?
+}
+
+@inline(always)
+pub fn RpmPackageView.supplements(pkg: RpmPackageView) -> DependencyIter from { pkg } fails { RpmError } {
+    pkg.header.dependencies(TAG_SUPPLEMENTNAME, TAG_SUPPLEMENTFLAGS, TAG_SUPPLEMENTVERSION)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Changelog Iterator (`ChangelogEntryView` & `ChangelogIter`)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a single RPM changelog entry.
+@derive(Copy, Eq)
+pub struct ChangelogEntryView {
+    pub timestamp: u32
+    pub name: [u8]
+    pub text: [u8]
+}
+
+/// Zero-allocation streaming iterator over `CHANGELOGTIME` / `CHANGELOGNAME` / `CHANGELOGTEXT`.
+@derive(Copy)
+pub struct ChangelogIter {
+    priv raw: [u8]
+    priv limit: u64
+    priv times_off: u64
+    priv names_pos: u64
+    priv texts_pos: u64
+    priv count: u32
+    priv index: u32
+}
+
+/// Construct a zero-allocation `ChangelogIter` from `h` (empty if all three tags are absent).
+pub fn HeaderView.changelog(h: HeaderView) -> ChangelogIter from { h } fails { RpmError } {
+    let te: Option<IndexEntry> = h.find_entry(TAG_CHANGELOGTIME)
+    let ne: Option<IndexEntry> = h.find_entry(TAG_CHANGELOGNAME)
+    let xe: Option<IndexEntry> = h.find_entry(TAG_CHANGELOGTEXT)
+
+    if te is .None && ne is .None && xe is .None {
+        return ChangelogIter {
+            raw: [],
+            limit: 0u64,
+            times_off: 0u64,
+            names_pos: 0u64,
+            texts_pos: 0u64,
+            count: 0u32,
+            index: 0u32,
+        }
+    }
+    let .Some(t_ent) = te else { fail .TagNotFound { tag: TAG_CHANGELOGTIME } }
+    let .Some(n_ent) = ne else { fail .TagNotFound { tag: TAG_CHANGELOGNAME } }
+    let .Some(x_ent) = xe else { fail .TagNotFound { tag: TAG_CHANGELOGTEXT } }
+
+    if t_ent.data_type != .Int32 {
+        fail .UnexpectedTagType {
+            tag: TAG_CHANGELOGTIME,
+            expected: 4u32,
+            actual: t_ent.data_type.to_u32(),
+        }
+    }
+    let n_cnt: u32 = match n_ent.data_type {
+        .StringArray => n_ent.count,
+        .String => 1u32,
+        _ => fail .UnexpectedTagType {
+            tag: TAG_CHANGELOGNAME,
+            expected: 8u32,
+            actual: n_ent.data_type.to_u32(),
+        },
+    }
+    let x_cnt: u32 = match x_ent.data_type {
+        .StringArray => x_ent.count,
+        .String => 1u32,
+        _ => fail .UnexpectedTagType {
+            tag: TAG_CHANGELOGTEXT,
+            expected: 8u32,
+            actual: x_ent.data_type.to_u32(),
+        },
+    }
+
+    let count: u32 = t_ent.count
+    if n_cnt < count { count = n_cnt }
+    if x_cnt < count { count = x_cnt }
+
+    ChangelogIter {
+        raw: h.raw,
+        limit: h.raw.len(),
+        times_off: h.store_offset + t_ent.offset.to_u64(),
+        names_pos: h.store_offset + n_ent.offset.to_u64(),
+        texts_pos: h.store_offset + x_ent.offset.to_u64(),
+        count,
+        index: 0u32,
+    }
+}
+
+@inline(always)
+pub fn RpmPackageView.changelog(pkg: RpmPackageView) -> ChangelogIter from { pkg } fails { RpmError } {
+    pkg.header.changelog()?
+}
+
+@inline(always)
+pub fn ChangelogIter.len(it: ChangelogIter) -> u32 {
+    it.count - it.index
+}
+
+@inline(always)
+pub fn ChangelogIter.next(mut it: ChangelogIter) -> Option<ChangelogEntryView> from { it } {
+    if it.index >= it.count {
+        return .None
+    }
+    let ts: u32 = std.bytes.load_u32_be(it.raw, it.times_off + it.index.to_u64() * 4u64)
+    let (name_span, next_n): (ByteSpan, u64) = read_next_nul_span(it.raw, it.names_pos, it.limit)
+    let (text_span, next_x): (ByteSpan, u64) = read_next_nul_span(it.raw, it.texts_pos, it.limit)
+    it.names_pos = next_n
+    it.texts_pos = next_x
+    it.index += 1u32
+    .Some(ChangelogEntryView {
+        timestamp: ts,
+        name: name_span.slice(it.raw),
+        text: text_span.slice(it.raw),
+    })
+}

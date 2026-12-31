@@ -1,0 +1,168 @@
+/// RPM 96-byte Lead (`Lead`) parser and encoder (`0xED 0xAB 0xEE 0xDB`).
+///
+/// The Lead sits at byte offset `0..96` of every RPM v3 / v4 file. Modern RPM
+/// tooling uses it primarily for magic identification and legacy compatibility;
+/// authoritative metadata lives in the Main Header.
+namespace rpm_package
+
+/// Package kind recorded in the RPM Lead `pkg_type` field (offset `6..8`).
+@derive(Copy, Eq, Show)
+pub enum PackageType {
+    /// Binary RPM package (`0`).
+    Binary
+    /// Source RPM package (`1`, `.src.rpm`).
+    Source
+    /// Any other non-standard numeric code.
+    Other { raw: u16 }
+}
+
+@inline(always)
+pub fn PackageType.from_u16(raw: u16) -> PackageType {
+    match raw {
+        0u16 => .Binary,
+        1u16 => .Source,
+        _ => .Other { raw },
+    }
+}
+
+@inline(always)
+pub fn PackageType.to_u16(t: PackageType) -> u16 {
+    match t {
+        .Binary => 0u16,
+        .Source => 1u16,
+        .Other { raw } => raw,
+    }
+}
+
+/// Decoded 96-byte RPM Lead structure (`@derive(Copy)`, zero-allocation).
+@derive(Copy, Eq, Show)
+pub struct Lead {
+    pub major: u8
+    pub minor: u8
+    pub pkg_type: u16
+    pub arch_num: u16
+    pub name: [u8; 66]
+    pub os_num: u16
+    pub signature_type: u16
+    pub reserved: [u8; 16]
+}
+
+/// Construct a canonical RPM v3.0 binary or source Lead (`signature_type = 5`).
+pub fn Lead.new(name: [u8], is_source: bool) -> Lead fails { RpmError } {
+    let name_buf: [u8; 66] = copy_fixed_66(name)?
+    Lead {
+        major: 3u8,
+        minor: 0u8,
+        pkg_type: if is_source { 1u16 } else { 0u16 },
+        arch_num: 0u16,
+        name: name_buf,
+        os_num: 1u16,
+        signature_type: LEAD_SIGTYPE_HEADER,
+        reserved: [0u8; 16],
+    }
+}
+
+/// Construct a canonical RPM v3.0 binary Lead, truncating `name` at 65 bytes if longer
+/// (matching `rpm-rs` `Lead::new`).
+pub fn Lead.new_truncating(name: [u8], is_source: bool) -> Lead {
+    let name_buf: [u8; 66] = [0u8; 66]
+    let max_copy: u64 = if name.len() < 65u64 { name.len() } else { 65u64 }
+    let i: u64 = 0u64
+    while i < max_copy {
+        name_buf[i] = name[i]
+        i += 1u64
+    }
+    Lead {
+        major: 3u8,
+        minor: 0u8,
+        pkg_type: if is_source { 1u16 } else { 0u16 },
+        arch_num: 0u16,
+        name: name_buf,
+        os_num: 1u16,
+        signature_type: LEAD_SIGTYPE_HEADER,
+        reserved: [0u8; 16],
+    }
+}
+
+/// Parse and validate the 96-byte RPM Lead at offset `0..96` of `data` (zero heap allocs).
+pub fn Lead.parse(data: [u8]) -> Lead fails { RpmError } {
+    if data.len() < LEAD_SIZE {
+        fail .Truncated { needed: LEAD_SIZE, available: data.len() }
+    }
+    let b0: u8 = data[0u64]
+    let b1: u8 = data[1u64]
+    let b2: u8 = data[2u64]
+    let b3: u8 = data[3u64]
+    if b0 != 0xEDu8 || b1 != 0xABu8 || b2 != 0xEEu8 || b3 != 0xDBu8 {
+        fail .InvalidLeadMagic { b0, b1, b2, b3 }
+    }
+
+    let major: u8 = data[4u64]
+    let minor: u8 = data[5u64]
+    let pkg_type: u16 = std.bytes.load_u16_be(data, 6u64)
+    let arch_num: u16 = std.bytes.load_u16_be(data, 8u64)
+    let name: [u8; 66] = read_fixed_66(data, 10u64)
+    let os_num: u16 = std.bytes.load_u16_be(data, 76u64)
+    let signature_type: u16 = std.bytes.load_u16_be(data, 78u64)
+    let reserved: [u8; 16] = read_fixed_16(data, 80u64)
+
+    Lead {
+        major,
+        minor,
+        pkg_type,
+        arch_num,
+        name,
+        os_num,
+        signature_type,
+        reserved,
+    }
+}
+
+/// Return the decoded `PackageType` (`Binary`, `Source`, or `Other`).
+@inline(always)
+pub fn Lead.package_type(lead: Lead) -> PackageType {
+    PackageType.from_u16(lead.pkg_type)
+}
+
+/// True if the Lead marks this as a source RPM (`pkg_type == 1`).
+@inline(always)
+pub fn Lead.is_source(lead: Lead) -> bool {
+    lead.pkg_type == 1u16
+}
+
+/// Length in bytes of the NUL-terminated `name` field inside `lead` (`0..=66`).
+@inline(always)
+pub fn Lead.name_len(lead: Lead) -> u64 {
+    let i: u64 = 0u64
+    while i < 66u64 {
+        if lead.name[i] == 0u8 {
+            return i
+        }
+        i += 1u64
+    }
+    66u64
+}
+
+/// Encode `lead` as exactly 96 bytes into `out`.
+pub fn Lead.write_to(lead: Lead, mut out: std.bytes.Bytes) {
+    out.push_byte(0xEDu8)
+    out.push_byte(0xABu8)
+    out.push_byte(0xEEu8)
+    out.push_byte(0xDBu8)
+    out.push_byte(lead.major)
+    out.push_byte(lead.minor)
+    out.push_u16_be(lead.pkg_type)
+    out.push_u16_be(lead.arch_num)
+    let i: u64 = 0u64
+    while i < 66u64 {
+        out.push_byte(lead.name[i])
+        i += 1u64
+    }
+    out.push_u16_be(lead.os_num)
+    out.push_u16_be(lead.signature_type)
+    let j: u64 = 0u64
+    while j < 16u64 {
+        out.push_byte(lead.reserved[j])
+        j += 1u64
+    }
+}

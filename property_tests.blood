@@ -1,0 +1,351 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `RpmPackageView.parse`,
+/// tag lookup, `FileEntryIter`, `DependencyIter`, `ChangelogIter`, and `rpmvercmp` / EVR,
+/// plus `std.Tape` round-trip property tests and zero-trap fuzzing on arbitrary bytes.
+namespace rpm_package
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_package_walk(pkg_bytes: [u8]) -> u64 fails { RpmError } {
+    let pkg: RpmPackageView = RpmPackageView.parse(pkg_bytes)?
+    let acc: u64 = pkg.lead.major.to_u64() + pkg.lead.signature_type.to_u64()
+    acc = acc + pkg.lead_name().len()
+    acc = acc + pkg.name()?.len() + pkg.version()?.len() + pkg.release()?.len()
+    acc = acc + pkg.epoch_or_zero()?.to_u64()
+    acc = acc + pkg.arch()?.len() + pkg.license()?.len() + pkg.summary()?.len()
+    acc = acc + pkg.build_time()? + pkg.installed_size()?
+    acc = acc + pkg.payload().len()
+
+    let _ = pkg.signature.region_info()?
+    let _ = pkg.header.region_info()?
+
+    // Walk every raw index entry
+    let eit: IndexEntryIter = pkg.header.entries()
+    loop {
+        let .Some(e) = eit.next() else { break }
+        acc = acc + e.tag.to_u64() + e.count.to_u64()
+    }
+
+    // Walk every file entry
+    let fit: FileEntryIter = pkg.files()?
+    loop {
+        let .Some(f) = fit.next()? else { break }
+        acc = acc + f.dir.len() + f.basename.len() + f.size + f.mode.raw.to_u64()
+            + f.mtime.to_u64() + f.flags.raw.to_u64() + f.digest.len()
+            + f.linkto.len() + f.user.len() + f.group.len()
+    }
+
+    // Walk requires & provides
+    let rit: DependencyIter = pkg.requires()?
+    loop {
+        let .Some(d) = rit.next() else { break }
+        acc = acc + d.name.len() + d.version.len() + d.flags.raw.to_u64()
+    }
+    let pit: DependencyIter = pkg.provides()?
+    loop {
+        let .Some(d) = pit.next() else { break }
+        acc = acc + d.name.len() + d.version.len() + d.flags.raw.to_u64()
+    }
+
+    // Walk changelog
+    let cit: ChangelogIter = pkg.changelog()?
+    loop {
+        let .Some(c) = cit.next() else { break }
+        acc = acc + c.timestamp.to_u64() + c.name.len() + c.text.len()
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_evr_suite() -> i32 {
+    let a: i32 = rpmvercmp("1.0~rc1", "1.0").to_i32()
+    let b: i32 = rpmvercmp("1.0^git2026", "1.0.1").to_i32()
+    let c: i32 = rpmvercmp("1.10", "1.2").to_i32()
+    let d: i32 = compare_evr_bytes("1:2.3.4-5.el9", "0:9.9.9-1.el9").to_i32()
+    let e: i32 = compare_nevra(
+        NevraView.parse("python3.9-3.9.12-2.fc39.x86_64"),
+        NevraView.parse("python3.11-3.11.7-2.fc39.x86_64"),
+    ).to_i32()
+    a + b + c + d + e
+}
+
+test "budget_zero_alloc_package_parse_files_deps_changelog" {
+    let w: RpmWriter = RpmWriter.new("systemd", "256.7", "1.fc41", "LGPL-2.1-or-later", "x86_64", "System manager")?
+    w.set_epoch(0u32)?
+    w.set_build_time(1_732_000_000u32)?
+    w.set_installed_size(14_500_000u32)?
+    w.set_payload_info("cpio", "zstd", "19")?
+    let dg: [u8] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    w.add_file("/usr/lib/systemd/", "systemd", 1_500_000u32, FileMode.regular(0o755u16), 1_732_000_000u32, FileFlags.from_raw(0u32), dg, "", "root", "root")
+    w.add_file("/usr/bin/", "systemctl", 420_000u32, FileMode.regular(0o755u16), 1_732_000_000u32, FileFlags.from_raw(0u32), dg, "", "root", "root")
+    w.add_file("/usr/sbin/", "init", 22u32, FileMode.symlink(0o777u16), 1_732_000_000u32, FileFlags.from_raw(0u32), "", "../lib/systemd/systemd", "root", "root")
+    w.add_file("/etc/systemd/", "system.conf", 1_800u32, FileMode.regular(0o644u16), 1_732_000_000u32, FileFlags.from_raw(FILE_FLAG_CONFIG | FILE_FLAG_NOREPLACE), dg, "", "root", "root")
+    w.add_require("glibc", "2.38", DependencyFlags.from_raw(DEP_GE))
+    w.add_require("libzstd.so.1()(64bit)", "", DependencyFlags.from_raw(DEP_ANY))
+    w.add_provide("systemd", "256.7-1.fc41", DependencyFlags.from_raw(DEP_EQUAL))
+    w.add_changelog(1_732_000_000u32, "Fedora <releng@fedoraproject.org> - 256.7-1", "- Update to 256.7")
+    let raw: Vec<u8> = w.finish("ZSTD-CPIO-STUB")?
+
+    let score: u64 = zero_alloc_full_package_walk(raw.view_of())?
+    assert score > 0u64
+}
+
+test "budget_zero_alloc_rpmvercmp_evr_nevra" {
+    // (-1) + (-1) + (+1) + (+1) + (-1) == -1
+    assert zero_alloc_evr_suite() == -1i32
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property & Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn draw_ident(mut t: std.Tape, min_len: u64, max_len: u64) -> Vec<u8> {
+    let n: u64 = min_len + t.pick(max_len - min_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let p: u64 = t.pick(37u64)
+        let ch: u8 = if p < 26u64 {
+            (97u64 + p).to_u8()
+        } else if p < 36u64 {
+            (48u64 + (p - 26u64)).to_u8()
+        } else {
+            46u8 // '.'
+        }
+        out.push(ch)
+        i += 1u64
+    }
+    out
+}
+
+priv fn draw_ver_string(mut t: std.Tape) -> Vec<u8> {
+    let n: u64 = t.pick(16u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let p: u64 = t.pick(20u64)
+        let ch: u8 = if p < 6u64 {
+            (48u64 + p).to_u8() // '0'..'5'
+        } else if p < 12u64 {
+            (97u64 + (p - 6u64)).to_u8() // 'a'..'f'
+        } else if p < 15u64 {
+            46u8 // '.'
+        } else if p < 17u64 {
+            126u8 // '~'
+        } else if p < 19u64 {
+            94u8 // '^'
+        } else {
+            95u8 // '_'
+        }
+        out.push(ch)
+        i += 1u64
+    }
+    out
+}
+
+test "prop_rpm_writer_roundtrip_and_zero_alloc" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..10u64 {
+        let name: Vec<u8> = draw_ident(mut t, 2u64, 16u64)
+        let ver: Vec<u8> = draw_ident(mut t, 1u64, 10u64)
+        let rel: Vec<u8> = draw_ident(mut t, 1u64, 8u64)
+        let ep: u32 = t.pick(5u64).to_u32()
+        let bt: u32 = 1_700_000_000u32 + t.pick(50_000_000u64).to_u32()
+        let sz: u32 = t.pick(10_000_000u64).to_u32()
+
+        let w: RpmWriter = RpmWriter.new(name.view_of(), ver.view_of(), rel.view_of(), "MIT", "x86_64", "prop")?
+        w.set_epoch(ep)?
+        w.set_build_time(bt)?
+        w.set_installed_size(sz)?
+
+        let nfiles: u64 = t.pick(6u64)
+        let fnames: Vec<Vec<u8>> = []
+        let fsizes: Vec<u32> = []
+        let k: u64 = 0u64
+        while k < nfiles {
+            let fnm: Vec<u8> = draw_ident(mut t, 2u64, 12u64)
+            let fsz: u32 = t.pick(65536u64).to_u32()
+            let dir: [u8] = if (k % 2u64) == 0u64 { "/usr/bin/" } else { "/etc/app/" }
+            w.add_file(dir, fnm.view_of(), fsz, FileMode.regular(0o644u16), bt, FileFlags.from_raw(0u32), "", "", "root", "root")
+            fnames.push(move fnm)
+            fsizes.push(fsz)
+            k += 1u64
+        }
+
+        let payload_len: u64 = t.pick(64u64)
+        let payload: Vec<u8> = Vec.with_capacity<u8>(payload_len)
+        let p: u64 = 0u64
+        while p < payload_len {
+            payload.push(t.pick(256u64).to_u8())
+            p += 1u64
+        }
+
+        let raw: Vec<u8> = w.finish(payload.view_of())?
+        let pkg: RpmPackageView = RpmPackageView.parse(raw.view_of())?
+        assert slice_eq(pkg.name()?, name.view_of())
+        assert slice_eq(pkg.version()?, ver.view_of())
+        assert slice_eq(pkg.release()?, rel.view_of())
+        assert pkg.epoch()? == ep
+        assert pkg.build_time()? == bt.to_u64()
+        assert pkg.installed_size()? == sz.to_u64()
+        assert slice_eq(pkg.payload(), payload.view_of())
+
+        let fit: FileEntryIter = pkg.files()?
+        assert fit.len().to_u64() == nfiles
+        let j: u64 = 0u64
+        while j < nfiles {
+            let .Some(fv) = fit.next()? else { assert false }
+            assert slice_eq(fv.basename, fnames[j].view_of())
+            assert fv.size == fsizes[j].to_u64()
+            j += 1u64
+        }
+        assert fit.next()? is .None
+
+        // Also prove zero-alloc full walk succeeds on every generated package!
+        assert zero_alloc_full_package_walk(raw.view_of())? > 0u64
+    }
+}
+
+test "prop_rpmvercmp_reflexive_antisymmetric_transitive" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..40u64 {
+        let a: Vec<u8> = draw_ver_string(mut t)
+        let b: Vec<u8> = draw_ver_string(mut t)
+        let c: Vec<u8> = draw_ver_string(mut t)
+
+        // Reflexivity
+        assert rpmvercmp(a.view_of(), a.view_of()) == .Equal
+
+        // Antisymmetry
+        let ab: CmpOrder = rpmvercmp(a.view_of(), b.view_of())
+        let ba: CmpOrder = rpmvercmp(b.view_of(), a.view_of())
+        match ab {
+            .Less => assert ba == .Greater,
+            .Equal => assert ba == .Equal,
+            .Greater => assert ba == .Less,
+        }
+
+        // Transitivity
+        let bc: CmpOrder = rpmvercmp(b.view_of(), c.view_of())
+        let ac: CmpOrder = rpmvercmp(a.view_of(), c.view_of())
+        if ab == .Less && (bc == .Less || bc == .Equal) {
+            assert ac == .Less
+        }
+        if ab == .Greater && (bc == .Greater || bc == .Equal) {
+            assert ac == .Greater
+        }
+        if ab == .Equal {
+            assert ac == bc
+        }
+    }
+}
+
+priv fn try_parse_pkg_len(buf: [u8]) -> u64 {
+    let pkg: RpmPackageView = RpmPackageView.parse(buf) catch {
+        RpmError.Truncated { .. }
+        | RpmError.InvalidLeadMagic { .. }
+        | RpmError.InvalidHeaderMagic { .. }
+        | RpmError.UnsupportedHeaderVersion { .. }
+        | RpmError.NonZeroHeaderReserved { .. }
+        | RpmError.InvalidTagDataType { .. }
+        | RpmError.EntryCountLimitExceeded { .. }
+        | RpmError.DataSizeLimitExceeded { .. }
+        | RpmError.HeaderSizeLimitExceeded { .. }
+        | RpmError.ArrayItemCountLimitExceeded { .. }
+        | RpmError.EntryOffsetOutOfBounds { .. }
+        | RpmError.EntryDataOutOfBounds { .. }
+        | RpmError.UnalignedEntryOffset { .. }
+        | RpmError.UnterminatedString { .. }
+        | RpmError.TagNotFound { .. }
+        | RpmError.UnexpectedTagType { .. }
+        | RpmError.InconsistentTagArrayLengths
+        | RpmError.InvalidDirIndex { .. }
+        | RpmError.EmptySymlinkTarget { .. }
+        | RpmError.SymlinkSizeMismatch { .. }
+        | RpmError.UnknownDigestAlgorithm { .. }
+        | RpmError.InvalidDigestLength { .. }
+        | RpmError.InvalidRegionTag { .. }
+        | RpmError.DuplicateTag { .. }
+        | RpmError.NameTooLong { .. }
+        | RpmError.IntegerOverflow => return 0u64,
+    }
+    pkg.raw.len()
+}
+
+test "prop_fuzz_arbitrary_and_mutated_rpm_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+
+    // 1. Completely arbitrary byte slices never trap Lead, Header, or Package parsers.
+    for _ in 0u64..40u64 {
+        let n: u64 = t.pick(256u64)
+        let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+        let i: u64 = 0u64
+        while i < n {
+            buf.push(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+        assert try_parse_pkg_len(buf.view_of()) <= n
+    }
+
+    // 2. Random mutations of a valid RPM package never trap on parse or file/dep iteration.
+    let w: RpmWriter = RpmWriter.new("fuzzpkg", "1.2.3", "4.el9", "MIT", "x86_64", "Fuzz seed")?
+    w.set_build_time(1_700_000_000u32)?
+    w.set_installed_size(4096u32)?
+    w.add_file("/usr/bin/", "fuzz", 128u32, FileMode.regular(0o755u16), 1_700_000_000u32, FileFlags.from_raw(0u32), "", "", "root", "root")
+    w.add_require("glibc", "2.34", DependencyFlags.from_raw(DEP_GE))
+    let base: Vec<u8> = w.finish("STUB")?
+
+    for _ in 0u64..30u64 {
+        let mut_buf: Vec<u8> = Vec.with_capacity<u8>(base.len())
+        let k: u64 = 0u64
+        while k < base.len() {
+            mut_buf.push(base[k])
+            k += 1u64
+        }
+        // Apply 1..=4 random byte flips or truncation
+        if t.pick(4u64) == 0u64 {
+            let cut: u64 = t.pick(mut_buf.len())
+            let truncated: [u8] = mut_buf.view_of()[0u64..cut]
+            assert try_parse_pkg_len(truncated) <= cut
+        } else {
+            let flips: u64 = 1u64 + t.pick(4u64)
+            let f: u64 = 0u64
+            while f < flips {
+                let pos: u64 = t.pick(mut_buf.len())
+                mut_buf[pos] = t.pick(256u64).to_u8()
+                f += 1u64
+            }
+            let _ = zero_alloc_full_package_walk(mut_buf.view_of()) catch {
+                RpmError.Truncated { .. }
+                | RpmError.InvalidLeadMagic { .. }
+                | RpmError.InvalidHeaderMagic { .. }
+                | RpmError.UnsupportedHeaderVersion { .. }
+                | RpmError.NonZeroHeaderReserved { .. }
+                | RpmError.InvalidTagDataType { .. }
+                | RpmError.EntryCountLimitExceeded { .. }
+                | RpmError.DataSizeLimitExceeded { .. }
+                | RpmError.HeaderSizeLimitExceeded { .. }
+                | RpmError.ArrayItemCountLimitExceeded { .. }
+                | RpmError.EntryOffsetOutOfBounds { .. }
+                | RpmError.EntryDataOutOfBounds { .. }
+                | RpmError.UnalignedEntryOffset { .. }
+                | RpmError.UnterminatedString { .. }
+                | RpmError.TagNotFound { .. }
+                | RpmError.UnexpectedTagType { .. }
+                | RpmError.InconsistentTagArrayLengths
+                | RpmError.InvalidDirIndex { .. }
+                | RpmError.EmptySymlinkTarget { .. }
+                | RpmError.SymlinkSizeMismatch { .. }
+                | RpmError.UnknownDigestAlgorithm { .. }
+                | RpmError.InvalidDigestLength { .. }
+                | RpmError.InvalidRegionTag { .. }
+                | RpmError.DuplicateTag { .. }
+                | RpmError.NameTooLong { .. }
+                | RpmError.IntegerOverflow => 0u64,
+            }
+        }
+    }
+}

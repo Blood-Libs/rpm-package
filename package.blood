@@ -1,0 +1,13 @@
+/// Pure Blood zero-allocation binary codec for Linux RPM v3 / v4 packages
+/// (Lead 96B magic `0xEDABEEDB`, Signature Header & Main Header magic `0x8EADE801`,
+/// all 10 RPM tag data types, 110+ official package/signature/file/dependency tags,
+/// zero-copy `HeaderView`/`RpmPackageView`/`FileEntryIter`/`DependencyIter`/`ChangelogIter`,
+/// canonical `rpmvercmp` & EVR/NEVRA comparison, and canonical RPM v4 `RpmHeaderBuilder`/`RpmWriter`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "rpm_package"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,757 @@
+/// Canonical RPM v4 Header Builder (`RpmHeaderBuilder`) and Package Writer (`RpmWriter`).
+///
+/// Automatically sorts header tags in ascending numeric order (as required by RPM v4),
+/// applies natural store alignment padding (`INT16` %2, `INT32` %4, `INT64` %8),
+/// generates valid immutable/signature region trailers (`HEADERSIGNATURES = 62` /
+/// `HEADERIMMUTABLE = 63`), and emits 8-byte aligned Signature Headers for exact
+/// round-trip compatibility with `RpmPackageView.parse` and `rpm-rs`.
+namespace rpm_package
+
+@derive(Copy, Eq)
+priv struct StagedEntry {
+    tag: u32
+    data_type: RpmTagType
+    count: u32
+    stage_start: u64
+    stage_len: u64
+}
+
+/// Incremental builder for a single RPM Header section (Signature or Main).
+pub struct RpmHeaderBuilder {
+    priv entries: Vec<StagedEntry>
+    priv staging: std.bytes.Bytes
+}
+
+/// Create an empty `RpmHeaderBuilder`.
+pub fn RpmHeaderBuilder.new() -> RpmHeaderBuilder {
+    RpmHeaderBuilder {
+        entries: [],
+        staging: std.bytes.Bytes.with_capacity(512u64),
+    }
+}
+
+/// Number of user entries added so far (excluding auto-generated region tag).
+@inline(always)
+pub fn RpmHeaderBuilder.entry_count(b: RpmHeaderBuilder) -> u64 {
+    b.entries.len()
+}
+
+priv fn RpmHeaderBuilder.check_unique_tag(b: RpmHeaderBuilder, tag: u32) fails { RpmError } {
+    let i: u64 = 0u64
+    let n: u64 = b.entries.len()
+    while i < n {
+        if b.entries[i].tag == tag {
+            fail .DuplicateTag { tag }
+        }
+        i += 1u64
+    }
+}
+
+/// Add a `NULL` (`0`) tag entry.
+pub fn RpmHeaderBuilder.add_null(mut b: RpmHeaderBuilder, tag: u32) fails { RpmError } {
+    b.check_unique_tag(tag)?
+    let start: u64 = b.staging.len()
+    b.entries.push(StagedEntry {
+        tag,
+        data_type: .Null,
+        count: 0u32,
+        stage_start: start,
+        stage_len: 0u64,
+    })
+}
+
+/// Add a `CHAR` (`1`) array tag entry.
+pub fn RpmHeaderBuilder.add_char(mut b: RpmHeaderBuilder, tag: u32, vals: [u8]) fails { RpmError } {
+    b.check_unique_tag(tag)?
+    if vals.len() > HEADER_MAX_ARRAY_ITEMS.to_u64() {
+        fail .ArrayItemCountLimitExceeded {
+            tag,
+            count: vals.len().to_u32(),
+            limit: HEADER_MAX_ARRAY_ITEMS,
+        }
+    }
+    let start: u64 = b.staging.len()
+    b.staging.push_bytes(vals)
+    b.entries.push(StagedEntry {
+        tag,
+        data_type: .Char,
+        count: vals.len().to_u32(),
+        stage_start: start,
+        stage_len: vals.len(),
+    })
+}
+
+/// Add a single `INT8` (`2`) tag entry.
+pub fn RpmHeaderBuilder.add_u8(mut b: RpmHeaderBuilder, tag: u32, val: u8) fails { RpmError } {
+    b.add_u8_array(tag, [val])?
+}
+
+/// Add an `INT8` (`2`) array tag entry.
+pub fn RpmHeaderBuilder.add_u8_array(mut b: RpmHeaderBuilder, tag: u32, vals: [u8]) fails { RpmError } {
+    b.check_unique_tag(tag)?
+    if vals.len() > HEADER_MAX_ARRAY_ITEMS.to_u64() {
+        fail .ArrayItemCountLimitExceeded {
+            tag,
+            count: vals.len().to_u32(),
+            limit: HEADER_MAX_ARRAY_ITEMS,
+        }
+    }
+    let start: u64 = b.staging.len()
+    b.staging.push_bytes(vals)
+    b.entries.push(StagedEntry {
+        tag,
+        data_type: .Int8,
+        count: vals.len().to_u32(),
+        stage_start: start,
+        stage_len: vals.len(),
+    })
+}
+
+/// Add a single `INT16` (`3`) tag entry.
+pub fn RpmHeaderBuilder.add_u16(mut b: RpmHeaderBuilder, tag: u32, val: u16) fails { RpmError } {
+    b.add_u16_array(tag, [val])?
+}
+
+/// Add an `INT16` (`3`) array tag entry (big-endian, automatically 2-byte aligned on build).
+pub fn RpmHeaderBuilder.add_u16_array(mut b: RpmHeaderBuilder, tag: u32, vals: [u16]) fails { RpmError } {
+    b.check_unique_tag(tag)?
+    if vals.len() > HEADER_MAX_ARRAY_ITEMS.to_u64() {
+        fail .ArrayItemCountLimitExceeded {
+            tag,
+            count: vals.len().to_u32(),
+            limit: HEADER_MAX_ARRAY_ITEMS,
+        }
+    }
+    let start: u64 = b.staging.len()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        b.staging.push_u16_be(vals[i])
+        i += 1u64
+    }
+    b.entries.push(StagedEntry {
+        tag,
+        data_type: .Int16,
+        count: vals.len().to_u32(),
+        stage_start: start,
+        stage_len: vals.len() * 2u64,
+    })
+}
+
+/// Add a single `INT32` (`4`) tag entry.
+pub fn RpmHeaderBuilder.add_u32(mut b: RpmHeaderBuilder, tag: u32, val: u32) fails { RpmError } {
+    b.add_u32_array(tag, [val])?
+}
+
+/// Add an `INT32` (`4`) array tag entry (big-endian, automatically 4-byte aligned on build).
+pub fn RpmHeaderBuilder.add_u32_array(mut b: RpmHeaderBuilder, tag: u32, vals: [u32]) fails { RpmError } {
+    b.check_unique_tag(tag)?
+    if vals.len() > HEADER_MAX_ARRAY_ITEMS.to_u64() {
+        fail .ArrayItemCountLimitExceeded {
+            tag,
+            count: vals.len().to_u32(),
+            limit: HEADER_MAX_ARRAY_ITEMS,
+        }
+    }
+    let start: u64 = b.staging.len()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        b.staging.push_u32_be(vals[i])
+        i += 1u64
+    }
+    b.entries.push(StagedEntry {
+        tag,
+        data_type: .Int32,
+        count: vals.len().to_u32(),
+        stage_start: start,
+        stage_len: vals.len() * 4u64,
+    })
+}
+
+/// Add a single `INT64` (`5`) tag entry.
+pub fn RpmHeaderBuilder.add_u64(mut b: RpmHeaderBuilder, tag: u32, val: u64) fails { RpmError } {
+    b.add_u64_array(tag, [val])?
+}
+
+/// Add an `INT64` (`5`) array tag entry (big-endian, automatically 8-byte aligned on build).
+pub fn RpmHeaderBuilder.add_u64_array(mut b: RpmHeaderBuilder, tag: u32, vals: [u64]) fails { RpmError } {
+    b.check_unique_tag(tag)?
+    if vals.len() > HEADER_MAX_ARRAY_ITEMS.to_u64() {
+        fail .ArrayItemCountLimitExceeded {
+            tag,
+            count: vals.len().to_u32(),
+            limit: HEADER_MAX_ARRAY_ITEMS,
+        }
+    }
+    let start: u64 = b.staging.len()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        b.staging.push_u64_be(vals[i])
+        i += 1u64
+    }
+    b.entries.push(StagedEntry {
+        tag,
+        data_type: .Int64,
+        count: vals.len().to_u32(),
+        stage_start: start,
+        stage_len: vals.len() * 8u64,
+    })
+}
+
+/// Add a `STRING` (`6`) NUL-terminated tag entry (`count == 1`).
+pub fn RpmHeaderBuilder.add_string(mut b: RpmHeaderBuilder, tag: u32, val: [u8]) fails { RpmError } {
+    b.check_unique_tag(tag)?
+    let start: u64 = b.staging.len()
+    b.staging.push_bytes(val)
+    b.staging.push_byte(0u8)
+    b.entries.push(StagedEntry {
+        tag,
+        data_type: .String,
+        count: 1u32,
+        stage_start: start,
+        stage_len: val.len() + 1u64,
+    })
+}
+
+/// Add a `BIN` (`7`) raw binary blob tag entry.
+pub fn RpmHeaderBuilder.add_bin(mut b: RpmHeaderBuilder, tag: u32, val: [u8]) fails { RpmError } {
+    b.check_unique_tag(tag)?
+    if val.len() > HEADER_MAX_DATA_SIZE.to_u64() {
+        fail .DataSizeLimitExceeded { size: HEADER_MAX_DATA_SIZE, limit: HEADER_MAX_DATA_SIZE }
+    }
+    let start: u64 = b.staging.len()
+    b.staging.push_bytes(val)
+    b.entries.push(StagedEntry {
+        tag,
+        data_type: .Bin,
+        count: val.len().to_u32(),
+        stage_start: start,
+        stage_len: val.len(),
+    })
+}
+
+/// Add an `I18NSTRING` (`9`) tag entry containing a single localized string (`count == 1`).
+pub fn RpmHeaderBuilder.add_i18n_string(mut b: RpmHeaderBuilder, tag: u32, val: [u8]) fails { RpmError } {
+    b.check_unique_tag(tag)?
+    let start: u64 = b.staging.len()
+    b.staging.push_bytes(val)
+    b.staging.push_byte(0u8)
+    b.entries.push(StagedEntry {
+        tag,
+        data_type: .I18nString,
+        count: 1u32,
+        stage_start: start,
+        stage_len: val.len() + 1u64,
+    })
+}
+
+/// Add a `STRING_ARRAY` (`8`) tag entry from a slice of byte-vector items.
+pub fn RpmHeaderBuilder.add_string_array_vecs(
+    mut b: RpmHeaderBuilder,
+    tag: u32,
+    items: Vec<Vec<u8>>,
+) fails { RpmError } {
+    b.check_unique_tag(tag)?
+    if items.len() > HEADER_MAX_ARRAY_ITEMS.to_u64() {
+        fail .ArrayItemCountLimitExceeded {
+            tag,
+            count: items.len().to_u32(),
+            limit: HEADER_MAX_ARRAY_ITEMS,
+        }
+    }
+    let start: u64 = b.staging.len()
+    let i: u64 = 0u64
+    while i < items.len() {
+        b.staging.push_bytes(items[i].view_of())
+        b.staging.push_byte(0u8)
+        i += 1u64
+    }
+    let total_len: u64 = b.staging.len() - start
+    b.entries.push(StagedEntry {
+        tag,
+        data_type: .StringArray,
+        count: items.len().to_u32(),
+        stage_start: start,
+        stage_len: total_len,
+    })
+}
+
+/// Add a `STRING_ARRAY` (`8`) tag entry from pre-packed NUL-terminated bytes and item `count`.
+pub fn RpmHeaderBuilder.add_string_array_nul(
+    mut b: RpmHeaderBuilder,
+    tag: u32,
+    nul_packed: [u8],
+    count: u32,
+) fails { RpmError } {
+    b.check_unique_tag(tag)?
+    if count > HEADER_MAX_ARRAY_ITEMS {
+        fail .ArrayItemCountLimitExceeded { tag, count, limit: HEADER_MAX_ARRAY_ITEMS }
+    }
+    // Verify packed bytes contain at least `count` NUL terminators.
+    let pos: u64 = 0u64
+    let rem: u32 = count
+    while rem > 0u32 {
+        let .Some(nul_at) = find_nul(nul_packed, pos, nul_packed.len()) else {
+            fail .UnterminatedString { tag, offset: pos }
+        }
+        pos = nul_at + 1u64
+        rem -= 1u32
+    }
+    let start: u64 = b.staging.len()
+    b.staging.push_bytes(nul_packed)
+    b.entries.push(StagedEntry {
+        tag,
+        data_type: .StringArray,
+        count,
+        stage_start: start,
+        stage_len: nul_packed.len(),
+    })
+}
+
+/// Insertion-sort `entries` in ascending tag order (canonical RPM v4 requirement).
+priv fn sort_staged_entries(mut entries: Vec<StagedEntry>) {
+    let n: u64 = entries.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: StagedEntry = entries[i]
+        let j: u64 = i
+        while j > 0u64 && entries[j - 1u64].tag > key.tag {
+            entries[j] = entries[j - 1u64]
+            j -= 1u64
+        }
+        entries[j] = key
+        i += 1u64
+    }
+}
+
+/// Encode the header into `out`, sorting tags ascending, aligning store offsets,
+/// optionally emitting a region tag (`TAG_HEADERSIGNATURES` or `TAG_HEADERIMMUTABLE`),
+/// and optionally appending 0..7 bytes of 8-byte alignment padding (`align_8 = true` for Signature Header).
+pub fn RpmHeaderBuilder.write_into(
+    mut b: RpmHeaderBuilder,
+    mut out: std.bytes.Bytes,
+    region_tag: Option<u32>,
+    align_8: bool,
+) fails { RpmError } {
+    let has_region: bool = region_tag is .Some(_)
+    let rtag: u32 = match region_tag {
+        .Some(t) => t,
+        .None => 0u32,
+    }
+    if has_region {
+        b.check_unique_tag(rtag)?
+    }
+
+    sort_staged_entries(mut b.entries)
+
+    let n_actual: u64 = b.entries.len()
+    let total_entries_u64: u64 = n_actual + (if has_region { 1u64 } else { 0u64 })
+    if total_entries_u64 > HEADER_MAX_ENTRIES.to_u64() {
+        fail .EntryCountLimitExceeded {
+            count: total_entries_u64.to_u32(),
+            limit: HEADER_MAX_ENTRIES,
+        }
+    }
+
+    let store: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.staging.len() + 64u64)
+    let offsets: Vec<u32> = Vec.with_capacity<u32>(n_actual)
+    let staged_view: [u8] = b.staging.view_of()
+
+    let i: u64 = 0u64
+    while i < n_actual {
+        let e: StagedEntry = b.entries[i]
+        let align: u64 = e.data_type.alignment()
+        let pad: u64 = align_padding_u64(store.len(), align)
+        let p: u64 = 0u64
+        while p < pad {
+            store.push_byte(0u8)
+            p += 1u64
+        }
+        let off_u64: u64 = store.len()
+        if off_u64 > HEADER_MAX_DATA_SIZE.to_u64() {
+            fail .DataSizeLimitExceeded { size: HEADER_MAX_DATA_SIZE, limit: HEADER_MAX_DATA_SIZE }
+        }
+        offsets.push(off_u64.to_u32())
+        if e.stage_len > 0u64 {
+            store.push_bytes(staged_view[e.stage_start..e.stage_start + e.stage_len])
+        }
+        i += 1u64
+    }
+
+    let region_offset: u32 = store.len().to_u32()
+    if has_region {
+        let neg_mag: u32 = total_entries_u64.to_u32() * 16u32
+        store.push_u32_be(rtag)
+        store.push_u32_be(7u32) // BIN
+        store.push_u32_be(neg_u32_be(neg_mag))
+        store.push_u32_be(16u32)
+    }
+
+    let data_size_u64: u64 = store.len()
+    if data_size_u64 > HEADER_MAX_DATA_SIZE.to_u64() {
+        fail .DataSizeLimitExceeded { size: HEADER_MAX_DATA_SIZE, limit: HEADER_MAX_DATA_SIZE }
+    }
+    let total_entries: u32 = total_entries_u64.to_u32()
+    let data_size: u32 = data_size_u64.to_u32()
+
+    // 16-byte Header Intro
+    out.push_byte(0x8Eu8)
+    out.push_byte(0xADu8)
+    out.push_byte(0xE8u8)
+    out.push_byte(HEADER_VERSION)
+    out.push_u32_be(0u32)
+    out.push_u32_be(total_entries)
+    out.push_u32_be(data_size)
+
+    // Region entry first (index 0), matching canonical RPM v4 & rpm-rs
+    if has_region {
+        out.push_u32_be(rtag)
+        out.push_u32_be(7u32)
+        out.push_u32_be(region_offset)
+        out.push_u32_be(16u32)
+    }
+
+    // Sorted index entries
+    let k: u64 = 0u64
+    while k < n_actual {
+        let e: StagedEntry = b.entries[k]
+        out.push_u32_be(e.tag)
+        out.push_u32_be(e.data_type.to_u32())
+        out.push_u32_be(offsets[k])
+        out.push_u32_be(e.count)
+        k += 1u64
+    }
+
+    // Data store
+    out.push_bytes(store.view_of())
+
+    // Optional 8-byte alignment padding for Signature Header
+    if align_8 {
+        let sig_pad: u64 = align_padding_u64(data_size_u64, SIG_HEADER_ALIGN)
+        let sp: u64 = 0u64
+        while sp < sig_pad {
+            out.push_byte(0u8)
+            sp += 1u64
+        }
+    }
+}
+
+/// Build the encoded header as a standalone `Vec<u8>`.
+pub fn RpmHeaderBuilder.build(
+    mut b: RpmHeaderBuilder,
+    region_tag: Option<u32>,
+    align_8: bool,
+) -> Vec<u8> fails { RpmError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.staging.len() + 256u64)
+    b.write_into(mut out, region_tag, align_8)?
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Canonical RPM v4 Package Writer (`RpmWriter`)
+// ---------------------------------------------------------------------------
+
+/// High-level canonical RPM v4 package encoder emitting Lead (96B) + 8-byte aligned
+/// Signature Header + Main Header + Payload.
+pub struct RpmWriter {
+    pub lead: Lead
+    pub sig: RpmHeaderBuilder
+    pub header: RpmHeaderBuilder
+    priv file_basenames: std.bytes.Bytes
+    priv file_dirnames: std.bytes.Bytes
+    priv file_dirnames_list: Vec<Vec<u8>>
+    priv file_dirindexes: Vec<u32>
+    priv file_sizes: Vec<u32>
+    priv file_modes: Vec<u16>
+    priv file_mtimes: Vec<u32>
+    priv file_flags: Vec<u32>
+    priv file_rdevs: Vec<u16>
+    priv file_digests: std.bytes.Bytes
+    priv file_links: std.bytes.Bytes
+    priv file_users: std.bytes.Bytes
+    priv file_groups: std.bytes.Bytes
+    priv file_count: u32
+    priv file_digest_algo: DigestAlgorithm
+
+    priv req_names: std.bytes.Bytes
+    priv req_versions: std.bytes.Bytes
+    priv req_flags: Vec<u32>
+    priv req_count: u32
+
+    priv prov_names: std.bytes.Bytes
+    priv prov_versions: std.bytes.Bytes
+    priv prov_flags: Vec<u32>
+    priv prov_count: u32
+
+    priv cl_times: Vec<u32>
+    priv cl_names: std.bytes.Bytes
+    priv cl_texts: std.bytes.Bytes
+    priv cl_count: u32
+}
+
+/// Initialize a canonical RPM v4 `RpmWriter` with core package identity tags.
+pub fn RpmWriter.new(
+    name: [u8],
+    version: [u8],
+    release: [u8],
+    license: [u8],
+    arch: [u8],
+    summary: [u8],
+) -> RpmWriter fails { RpmError } {
+    let lead_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(66u64)
+    lead_buf.push_bytes(name)
+    lead_buf.push_byte(45u8) // '-'
+    lead_buf.push_bytes(version)
+    lead_buf.push_byte(45u8) // '-'
+    lead_buf.push_bytes(release)
+    let lead: Lead = Lead.new_truncating(lead_buf.view_of(), false)
+
+    let hdr: RpmHeaderBuilder = RpmHeaderBuilder.new()
+    hdr.add_string_array_nul(TAG_HEADERI18NTABLE, "C\0", 1u32)?
+    hdr.add_string(TAG_NAME, name)?
+    hdr.add_string(TAG_VERSION, version)?
+    hdr.add_string(TAG_RELEASE, release)?
+    hdr.add_i18n_string(TAG_SUMMARY, summary)?
+    hdr.add_string(TAG_LICENSE, license)?
+    hdr.add_string(TAG_OS, "linux")?
+    hdr.add_string(TAG_ARCH, arch)?
+    hdr.add_string(TAG_ENCODING, "utf-8")?
+
+    RpmWriter {
+        lead,
+        sig: RpmHeaderBuilder.new(),
+        header: hdr,
+        file_basenames: std.bytes.Bytes.with_capacity(128u64),
+        file_dirnames: std.bytes.Bytes.with_capacity(128u64),
+        file_dirnames_list: [],
+        file_dirindexes: [],
+        file_sizes: [],
+        file_modes: [],
+        file_mtimes: [],
+        file_flags: [],
+        file_rdevs: [],
+        file_digests: std.bytes.Bytes.with_capacity(128u64),
+        file_links: std.bytes.Bytes.with_capacity(64u64),
+        file_users: std.bytes.Bytes.with_capacity(64u64),
+        file_groups: std.bytes.Bytes.with_capacity(64u64),
+        file_count: 0u32,
+        file_digest_algo: .Sha2_256,
+        req_names: std.bytes.Bytes.with_capacity(64u64),
+        req_versions: std.bytes.Bytes.with_capacity(64u64),
+        req_flags: [],
+        req_count: 0u32,
+        prov_names: std.bytes.Bytes.with_capacity(64u64),
+        prov_versions: std.bytes.Bytes.with_capacity(64u64),
+        prov_flags: [],
+        prov_count: 0u32,
+        cl_times: [],
+        cl_names: std.bytes.Bytes.with_capacity(64u64),
+        cl_texts: std.bytes.Bytes.with_capacity(64u64),
+        cl_count: 0u32,
+    }
+}
+
+/// Set the package epoch (`RPMTAG_EPOCH`).
+pub fn RpmWriter.set_epoch(mut w: RpmWriter, epoch: u32) fails { RpmError } {
+    w.header.add_u32(TAG_EPOCH, epoch)?
+}
+
+/// Set the package full description (`RPMTAG_DESCRIPTION`).
+pub fn RpmWriter.set_description(mut w: RpmWriter, desc: [u8]) fails { RpmError } {
+    w.header.add_i18n_string(TAG_DESCRIPTION, desc)?
+}
+
+/// Set the package vendor (`RPMTAG_VENDOR`).
+pub fn RpmWriter.set_vendor(mut w: RpmWriter, vendor: [u8]) fails { RpmError } {
+    w.header.add_string(TAG_VENDOR, vendor)?
+}
+
+/// Set the package homepage URL (`RPMTAG_URL`).
+pub fn RpmWriter.set_url(mut w: RpmWriter, url: [u8]) fails { RpmError } {
+    w.header.add_string(TAG_URL, url)?
+}
+
+/// Set the package build timestamp (`RPMTAG_BUILDTIME`).
+pub fn RpmWriter.set_build_time(mut w: RpmWriter, ts: u32) fails { RpmError } {
+    w.header.add_u32(TAG_BUILDTIME, ts)?
+}
+
+/// Set the total installed size (`RPMTAG_SIZE`).
+pub fn RpmWriter.set_installed_size(mut w: RpmWriter, size: u32) fails { RpmError } {
+    w.header.add_u32(TAG_SIZE, size)?
+}
+
+/// Set payload format (`"cpio"`), compressor (`"zstd"`/`"gzip"`/`"xz"`), and flags (`"19"`).
+pub fn RpmWriter.set_payload_info(
+    mut w: RpmWriter,
+    format: [u8],
+    compressor: [u8],
+    flags: [u8],
+) fails { RpmError } {
+    w.header.add_string(TAG_PAYLOADFORMAT, format)?
+    w.header.add_string(TAG_PAYLOADCOMPRESSOR, compressor)?
+    w.header.add_string(TAG_PAYLOADFLAGS, flags)?
+}
+
+/// Override the file digest algorithm (`RPMTAG_FILEDIGESTALGO`, default `Sha2_256`).
+pub fn RpmWriter.set_file_digest_algorithm(mut w: RpmWriter, algo: DigestAlgorithm) {
+    w.file_digest_algo = algo
+}
+
+priv fn RpmWriter.intern_dir(mut w: RpmWriter, dir: [u8]) -> u32 {
+    let i: u64 = 0u64
+    while i < w.file_dirnames_list.len() {
+        if slice_eq(w.file_dirnames_list[i].view_of(), dir) {
+            return i.to_u32()
+        }
+        i += 1u64
+    }
+    let idx: u32 = w.file_dirnames_list.len().to_u32()
+    let copy: Vec<u8> = Vec.with_capacity<u8>(dir.len())
+    let k: u64 = 0u64
+    while k < dir.len() {
+        copy.push(dir[k])
+        k += 1u64
+    }
+    w.file_dirnames_list.push(move copy)
+    w.file_dirnames.push_bytes(dir)
+    w.file_dirnames.push_byte(0u8)
+    idx
+}
+
+/// Append a file metadata entry (deduplicating `dir` into `DIRNAMES` automatically).
+pub fn RpmWriter.add_file(
+    mut w: RpmWriter,
+    dir: [u8],
+    basename: [u8],
+    size: u32,
+    mode: FileMode,
+    mtime: u32,
+    flags: FileFlags,
+    digest_hex: [u8],
+    linkto: [u8],
+    user: [u8],
+    group: [u8],
+) {
+    let dir_idx: u32 = w.intern_dir(dir)
+    w.file_dirindexes.push(dir_idx)
+    w.file_basenames.push_bytes(basename)
+    w.file_basenames.push_byte(0u8)
+    w.file_sizes.push(size)
+    w.file_modes.push(mode.raw)
+    w.file_mtimes.push(mtime)
+    w.file_flags.push(flags.raw)
+    w.file_rdevs.push(0u16)
+    w.file_digests.push_bytes(digest_hex)
+    w.file_digests.push_byte(0u8)
+    w.file_links.push_bytes(linkto)
+    w.file_links.push_byte(0u8)
+    w.file_users.push_bytes(user)
+    w.file_users.push_byte(0u8)
+    w.file_groups.push_bytes(group)
+    w.file_groups.push_byte(0u8)
+    w.file_count += 1u32
+}
+
+/// Append a `Requires` dependency entry.
+pub fn RpmWriter.add_require(mut w: RpmWriter, name: [u8], version: [u8], flags: DependencyFlags) {
+    w.req_names.push_bytes(name)
+    w.req_names.push_byte(0u8)
+    w.req_versions.push_bytes(version)
+    w.req_versions.push_byte(0u8)
+    w.req_flags.push(flags.raw)
+    w.req_count += 1u32
+}
+
+/// Append a `Provides` dependency entry.
+pub fn RpmWriter.add_provide(mut w: RpmWriter, name: [u8], version: [u8], flags: DependencyFlags) {
+    w.prov_names.push_bytes(name)
+    w.prov_names.push_byte(0u8)
+    w.prov_versions.push_bytes(version)
+    w.prov_versions.push_byte(0u8)
+    w.prov_flags.push(flags.raw)
+    w.prov_count += 1u32
+}
+
+/// Append a changelog entry.
+pub fn RpmWriter.add_changelog(mut w: RpmWriter, timestamp: u32, name: [u8], text: [u8]) {
+    w.cl_times.push(timestamp)
+    w.cl_names.push_bytes(name)
+    w.cl_names.push_byte(0u8)
+    w.cl_texts.push_bytes(text)
+    w.cl_texts.push_byte(0u8)
+    w.cl_count += 1u32
+}
+
+/// Finalize the RPM v4 package (Lead 96B + Signature Header aligned 8B + Main Header + `payload`).
+pub fn RpmWriter.finish(mut w: RpmWriter, payload: [u8]) -> Vec<u8> fails { RpmError } {
+    if w.file_count > 0u32 {
+        w.header.add_u32_array(TAG_FILESIZES, w.file_sizes.view_of())?
+        w.header.add_u16_array(TAG_FILEMODES, w.file_modes.view_of())?
+        w.header.add_u16_array(TAG_FILERDEVS, w.file_rdevs.view_of())?
+        w.header.add_u32_array(TAG_FILEMTIMES, w.file_mtimes.view_of())?
+        w.header.add_string_array_nul(TAG_FILEDIGESTS, w.file_digests.view_of(), w.file_count)?
+        w.header.add_string_array_nul(TAG_FILELINKTOS, w.file_links.view_of(), w.file_count)?
+        w.header.add_u32_array(TAG_FILEFLAGS, w.file_flags.view_of())?
+        w.header.add_string_array_nul(TAG_FILEUSERNAME, w.file_users.view_of(), w.file_count)?
+        w.header.add_string_array_nul(TAG_FILEGROUPNAME, w.file_groups.view_of(), w.file_count)?
+        w.header.add_u32_array(TAG_DIRINDEXES, w.file_dirindexes.view_of())?
+        w.header.add_string_array_nul(TAG_BASENAMES, w.file_basenames.view_of(), w.file_count)?
+        w.header.add_string_array_nul(
+            TAG_DIRNAMES,
+            w.file_dirnames.view_of(),
+            w.file_dirnames_list.len().to_u32(),
+        )?
+        w.header.add_u32(TAG_FILEDIGESTALGO, w.file_digest_algo.to_u32())?
+    }
+
+    if w.req_count > 0u32 {
+        w.header.add_u32_array(TAG_REQUIREFLAGS, w.req_flags.view_of())?
+        w.header.add_string_array_nul(TAG_REQUIRENAME, w.req_names.view_of(), w.req_count)?
+        w.header.add_string_array_nul(TAG_REQUIREVERSION, w.req_versions.view_of(), w.req_count)?
+    }
+
+    if w.prov_count > 0u32 {
+        w.header.add_string_array_nul(TAG_PROVIDENAME, w.prov_names.view_of(), w.prov_count)?
+        w.header.add_u32_array(TAG_PROVIDEFLAGS, w.prov_flags.view_of())?
+        w.header.add_string_array_nul(TAG_PROVIDEVERSION, w.prov_versions.view_of(), w.prov_count)?
+    }
+
+    if w.cl_count > 0u32 {
+        w.header.add_u32_array(TAG_CHANGELOGTIME, w.cl_times.view_of())?
+        w.header.add_string_array_nul(TAG_CHANGELOGNAME, w.cl_names.view_of(), w.cl_count)?
+        w.header.add_string_array_nul(TAG_CHANGELOGTEXT, w.cl_texts.view_of(), w.cl_count)?
+    }
+
+    let main_bytes: Vec<u8> = w.header.build(.Some(TAG_HEADERIMMUTABLE), false)?
+    let combined_size: u64 = checked_add_u64(main_bytes.len(), payload.len())?
+
+    if !w.sig.has_entry(SIGTAG_SIZE) && combined_size <= std.u32.MAX.to_u64() {
+        w.sig.add_u32(SIGTAG_SIZE, combined_size.to_u32())?
+    }
+    if !w.sig.has_entry(SIGTAG_PAYLOADSIZE) && payload.len() <= std.u32.MAX.to_u64() {
+        w.sig.add_u32(SIGTAG_PAYLOADSIZE, payload.len().to_u32())?
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        LEAD_SIZE + main_bytes.len() + payload.len() + 256u64,
+    )
+    w.lead.write_to(mut out)
+    w.sig.write_into(mut out, .Some(TAG_HEADERSIGNATURES), true)?
+    out.push_bytes(main_bytes.view_of())
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// True if `tag` has already been added to `b`.
+@inline(always)
+pub fn RpmHeaderBuilder.has_entry(b: RpmHeaderBuilder, tag: u32) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = b.entries.len()
+    while i < n {
+        if b.entries[i].tag == tag {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}

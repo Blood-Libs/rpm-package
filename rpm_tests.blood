@@ -1,0 +1,1000 @@
+/// Exhaustive unit tests for RPM Lead, Signature Header (8-byte alignment padding),
+/// Main Header, all 10 RPM tag types, region tags, FileEntryIter, DependencyIter,
+/// ChangelogIter, and strict error/malformed-input rejection.
+namespace rpm_package
+
+priv fn hex64(ch: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    let i: u64 = 0u64
+    while i < 64u64 {
+        out.push(ch)
+        i += 1u64
+    }
+    out
+}
+
+priv fn hex32(ch: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push(ch)
+        i += 1u64
+    }
+    out
+}
+
+test "lead_parse_write_binary_and_source" {
+    let lead_bin: Lead = Lead.new("nginx-1.26.2-1.el9", false)?
+    assert lead_bin.major == 3u8
+    assert lead_bin.minor == 0u8
+    assert lead_bin.package_type() == .Binary
+    assert !lead_bin.is_source()
+    assert lead_bin.signature_type == LEAD_SIGTYPE_HEADER
+    assert lead_bin.name_len() == 18u64
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    lead_bin.write_to(mut out)
+    assert out.len() == LEAD_SIZE
+    let parsed: Lead = Lead.parse(out.view_of())?
+    assert parsed == lead_bin
+
+    let lead_src: Lead = Lead.new("kernel-6.12.0-1.fc42", true)?
+    assert lead_src.package_type() == .Source
+    assert lead_src.is_source()
+
+    // Name exceeding 65 bytes fails Lead.new but succeeds with Lead.new_truncating
+    let long_name: [u8; 70] = [97u8; 70]
+    let too_long: bool = match (Lead.new(long_name, false) catch {
+        RpmError.NameTooLong { len, max } => {
+            assert len == 70u64 && max == 65u64
+            Lead.new_truncating(long_name, false)
+        },
+        _ => {
+            assert false
+            Lead.new_truncating([], false)
+        },
+    }) {
+        l => l.name_len() == 65u64,
+    }
+    assert too_long
+}
+
+test "lead_rejects_truncation_and_invalid_magic" {
+    let short: [u8; 16] = [0xEDu8; 16]
+    let saw_trunc: bool = false
+    let _ = Lead.parse(short) catch {
+        RpmError.Truncated { needed, available } => {
+            assert needed == 96u64 && available == 16u64
+            saw_trunc = true
+            Lead.new_truncating([], false)
+        },
+        _ => {
+            assert false
+            Lead.new_truncating([], false)
+        },
+    }
+    assert saw_trunc
+
+    let bad: [u8; 96] = [0u8; 96]
+    bad[0u64] = 0xEDu8
+    bad[1u64] = 0xABu8
+    bad[2u64] = 0xEEu8
+    bad[3u64] = 0xFFu8
+    let saw_magic: bool = false
+    let _ = Lead.parse(bad) catch {
+        RpmError.InvalidLeadMagic { b0, b1, b2, b3 } => {
+            assert b0 == 0xEDu8 && b1 == 0xABu8 && b2 == 0xEEu8 && b3 == 0xFFu8
+            saw_magic = true
+            Lead.new_truncating([], false)
+        },
+        _ => {
+            assert false
+            Lead.new_truncating([], false)
+        },
+    }
+    assert saw_magic
+}
+
+test "header_all_ten_rpm_tag_types_and_alignment" {
+    let b: RpmHeaderBuilder = RpmHeaderBuilder.new()
+    b.add_null(2000u32)?
+    b.add_char(2001u32, "ABC")?
+    b.add_u8_array(2002u32, [7u8, 42u8, 255u8])?
+    b.add_string(2003u32, "x")? // 2 bytes -> pushes store to odd/non-4-aligned offset
+    b.add_u16_array(2004u32, [0x0102u16, 0xABCDu16, 0xFFFFu16])?
+    b.add_u8(2005u32, 9u8)? // misaligns before INT32
+    b.add_u32_array(2006u32, [0x1122_3344u32, 0xDEAD_BEEFu32])?
+    b.add_u8(2007u32, 11u8)? // misaligns before INT64
+    b.add_u64_array(2008u32, [0x0102_0304_0506_0708u64, 0xFEDC_BA98_7654_3210u64])?
+    b.add_bin(2009u32, [0xDEu8, 0xADu8, 0x00u8, 0xBEu8, 0xEFu8])?
+    b.add_string_array_nul(2010u32, "alpha\0beta\0gamma\0", 3u32)?
+    b.add_i18n_string(2011u32, "Localized summary text")?
+
+    let raw: Vec<u8> = b.build(.Some(TAG_HEADERIMMUTABLE), false)?
+    let hv: HeaderView = HeaderView.parse(raw.view_of(), false)?
+    assert hv.entry_count() == 13u32 // 12 user tags + 1 region tag
+
+    // Verify region tag
+    let .Some(rinfo) = hv.region_info()? else { assert false }
+    assert rinfo.tag == TAG_HEADERIMMUTABLE
+    assert rinfo.region_entry_count == 13u32
+    assert rinfo.negative_offset_mag == 13u32 * 16u32
+
+    // Verify alignment of INT16, INT32, INT64 offsets in store
+    let .Some(e16) = hv.find_entry(2004u32) else { assert false }
+    assert (e16.offset % 2u32) == 0u32
+    let .Some(e32) = hv.find_entry(2006u32) else { assert false }
+    assert (e32.offset % 4u32) == 0u32
+    let .Some(e64) = hv.find_entry(2008u32) else { assert false }
+    assert (e64.offset % 8u32) == 0u32
+
+    // Verify all typed getters & iterators
+    let .Some(enull) = hv.find_entry(2000u32) else { assert false }
+    assert enull.data_type == .Null && enull.count == 0u32
+
+    assert hv.get_char(2001u32)? == 65u8
+    assert slice_eq(hv.get_bytes(2001u32)?, "ABC")
+    assert hv.get_u8(2002u32)? == 7u8
+    assert slice_eq(hv.get_bytes(2002u32)?, [7u8, 42u8, 255u8])
+    assert slice_eq(hv.get_string(2003u32)?, "x")
+    assert hv.get_u16(2004u32)? == 0x0102u16
+    assert hv.get_u32(2006u32)? == 0x1122_3344u32
+    assert hv.get_u64(2008u32)? == 0x0102_0304_0506_0708u64
+    assert slice_eq(hv.get_bytes(2009u32)?, [0xDEu8, 0xADu8, 0x00u8, 0xBEu8, 0xEFu8])
+    assert slice_eq(hv.get_i18n_string(2011u32)?, "Localized summary text")
+
+    let it16: U16ArrayIter = hv.iter_u16_array(2004u32)?
+    assert it16.len() == 3u32
+    assert it16.next() == .Some(0x0102u16)
+    assert it16.next() == .Some(0xABCDu16)
+    assert it16.next() == .Some(0xFFFFu16)
+    assert it16.next() is .None
+
+    let it32: U32ArrayIter = hv.iter_u32_array(2006u32)?
+    assert it32.next() == .Some(0x1122_3344u32)
+    assert it32.next() == .Some(0xDEAD_BEEFu32)
+    assert it32.next() is .None
+
+    let it64: U64ArrayIter = hv.iter_u64_array(2008u32)?
+    assert it64.next() == .Some(0x0102_0304_0506_0708u64)
+    assert it64.next() == .Some(0xFEDC_BA98_7654_3210u64)
+    assert it64.next() is .None
+
+    let its: StringArrayIter = hv.iter_string_array(2010u32)?
+    assert its.len() == 3u32
+    let .Some(s0) = its.next() else { assert false }
+    assert slice_eq(s0, "alpha")
+    let .Some(s1) = its.next() else { assert false }
+    assert slice_eq(s1, "beta")
+    let .Some(s2) = its.next() else { assert false }
+    assert slice_eq(s2, "gamma")
+    assert its.next() is .None
+}
+
+test "signature_header_8byte_padding_all_eight_remainders" {
+    // Test data_size % 8 == 0, 1, 2, 3, 4, 5, 6, 7
+    let blob_len: u64 = 1u64
+    while blob_len <= 8u64 {
+        let blob: Vec<u8> = Vec.with_capacity<u8>(blob_len)
+        let k: u64 = 0u64
+        while k < blob_len {
+            blob.push((0x30u64 + k).to_u8())
+            k += 1u64
+        }
+
+        let w: RpmWriter = RpmWriter.new("padpkg", "1.0", "1", "MIT", "noarch", "Padding test")?
+        w.sig.add_bin(SIGTAG_MD5, blob.view_of())?
+        let pkg_bytes: Vec<u8> = w.finish("PAYLOAD-OK")?
+
+        let pkg: RpmPackageView = RpmPackageView.parse(pkg_bytes.view_of())?
+        let segs: PackageSegmentOffsets = pkg.segment_offsets()
+        assert segs.lead == 0u64
+        assert segs.signature_header == 96u64
+        // Main header MUST begin on an 8-byte aligned offset!
+        assert (segs.header % 8u64) == 0u64
+        assert segs.signature_padding == (8u64 - (pkg.signature.data_store_size().to_u64() % 8u64)) % 8u64
+        assert slice_eq(pkg.sig_md5()?, blob.view_of())
+        assert slice_eq(pkg.name()?, "padpkg")
+        assert slice_eq(pkg.payload(), "PAYLOAD-OK")
+
+        blob_len += 1u64
+    }
+}
+
+test "header_entry_iterator_and_sorted_order" {
+    let b: RpmHeaderBuilder = RpmHeaderBuilder.new()
+    b.add_string(TAG_ARCH, "x86_64")?
+    b.add_string(TAG_NAME, "zlib")?
+    b.add_string(TAG_LICENSE, "Zlib")?
+    b.add_string(TAG_RELEASE, "4.el9")?
+    b.add_string(TAG_VERSION, "1.3.1")?
+
+    let raw: Vec<u8> = b.build(.Some(TAG_HEADERIMMUTABLE), false)?
+    let hv: HeaderView = HeaderView.parse(raw.view_of(), false)?
+    let it: IndexEntryIter = hv.entries()
+    assert it.len() == 6u32
+
+    // Entry 0 is region tag 63; entries 1..5 must be sorted ascending by tag
+    let .Some(e0) = it.next() else { assert false }
+    assert e0.tag == TAG_HEADERIMMUTABLE
+    let prev: u32 = 0u32
+    let seen: u32 = 0u32
+    loop {
+        let .Some(e) = it.next() else { break }
+        assert e.tag > prev
+        prev = e.tag
+        seen += 1u32
+    }
+    assert seen == 5u32
+}
+
+test "header_rejects_bad_magic_version_and_reserved" {
+    // Bad header magic
+    let bad_magic: [u8; 16] = [0x8Eu8, 0xADu8, 0x00u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let ok1: bool = false
+    let _ = HeaderView.parse(bad_magic, false) catch {
+        RpmError.InvalidHeaderMagic { b0, b1, b2 } => {
+            assert b0 == 0x8Eu8 && b1 == 0xADu8 && b2 == 0x00u8
+            ok1 = true
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+        _ => {
+            assert false
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+    }
+    assert ok1
+
+    // Unsupported version 2
+    let bad_ver: [u8; 16] = [0x8Eu8, 0xADu8, 0xE8u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let ok2: bool = false
+    let _ = HeaderView.parse(bad_ver, false) catch {
+        RpmError.UnsupportedHeaderVersion { version } => {
+            assert version == 2u8
+            ok2 = true
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+        _ => {
+            assert false
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+    }
+    assert ok2
+
+    // Non-zero reserved bytes
+    let bad_res: [u8; 16] = [0x8Eu8, 0xADu8, 0xE8u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let ok3: bool = false
+    let _ = HeaderView.parse(bad_res, false) catch {
+        RpmError.NonZeroHeaderReserved { raw } => {
+            assert raw == 1u32
+            ok3 = true
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+        _ => {
+            assert false
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+    }
+    assert ok3
+}
+
+test "header_rejects_limits_negative_offset_misalignment_and_unterminated_string" {
+    // 1. Entry count > HEADER_MAX_ENTRIES
+    let b1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    b1.push_bytes([0x8Eu8, 0xADu8, 0xE8u8, 1u8])
+    b1.push_u32_be(0u32)
+    b1.push_u32_be(HEADER_MAX_ENTRIES + 1u32)
+    b1.push_u32_be(0u32)
+    let e1: bool = false
+    let _ = HeaderView.parse(b1.view_of(), false) catch {
+        RpmError.EntryCountLimitExceeded { .. } => {
+            e1 = true
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+        _ => {
+            assert false
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+    }
+    assert e1
+
+    // 2. Negative entry offset (0xFFFF_FFFF)
+    let b2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36u64)
+    b2.push_bytes([0x8Eu8, 0xADu8, 0xE8u8, 1u8])
+    b2.push_u32_be(0u32)
+    b2.push_u32_be(1u32)
+    b2.push_u32_be(4u32)
+    b2.push_u32_be(TAG_NAME)
+    b2.push_u32_be(7u32) // BIN
+    b2.push_u32_be(0xFFFF_FFFFu32) // -1
+    b2.push_u32_be(1u32)
+    b2.push_u32_be(0u32)
+    let e2: bool = false
+    let _ = HeaderView.parse(b2.view_of(), false) catch {
+        RpmError.EntryOffsetOutOfBounds { tag, .. } => {
+            assert tag == TAG_NAME
+            e2 = true
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+        _ => {
+            assert false
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+    }
+    assert e2
+
+    // 3. Misaligned INT32 at offset 2
+    let b3: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+    b3.push_bytes([0x8Eu8, 0xADu8, 0xE8u8, 1u8])
+    b3.push_u32_be(0u32)
+    b3.push_u32_be(1u32)
+    b3.push_u32_be(8u32)
+    b3.push_u32_be(TAG_SIZE)
+    b3.push_u32_be(4u32) // INT32
+    b3.push_u32_be(2u32) // NOT % 4!
+    b3.push_u32_be(1u32)
+    b3.push_u64_be(0u64)
+    let e3: bool = false
+    let _ = HeaderView.parse(b3.view_of(), false) catch {
+        RpmError.UnalignedEntryOffset { tag, offset, alignment } => {
+            assert tag == TAG_SIZE && offset == 2u64 && alignment == 4u64
+            e3 = true
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+        _ => {
+            assert false
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+    }
+    assert e3
+
+    // 4. Unterminated STRING (no NUL in store)
+    let b4: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+    b4.push_bytes([0x8Eu8, 0xADu8, 0xE8u8, 1u8])
+    b4.push_u32_be(0u32)
+    b4.push_u32_be(1u32)
+    b4.push_u32_be(5u32)
+    b4.push_u32_be(TAG_NAME)
+    b4.push_u32_be(6u32) // STRING
+    b4.push_u32_be(0u32)
+    b4.push_u32_be(1u32)
+    b4.push_bytes("hello") // missing NUL!
+    let e4: bool = false
+    let _ = HeaderView.parse(b4.view_of(), false) catch {
+        RpmError.UnterminatedString { tag, .. } => {
+            assert tag == TAG_NAME
+            e4 = true
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+        _ => {
+            assert false
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+    }
+    assert e4
+
+    // 5. Invalid tag data type (10)
+    let b5: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    b5.push_bytes([0x8Eu8, 0xADu8, 0xE8u8, 1u8])
+    b5.push_u32_be(0u32)
+    b5.push_u32_be(1u32)
+    b5.push_u32_be(0u32)
+    b5.push_u32_be(TAG_NAME)
+    b5.push_u32_be(10u32) // invalid
+    b5.push_u32_be(0u32)
+    b5.push_u32_be(0u32)
+    let e5: bool = false
+    let _ = HeaderView.parse(b5.view_of(), false) catch {
+        RpmError.InvalidTagDataType { raw_type, .. } => {
+            assert raw_type == 10u32
+            e5 = true
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+        _ => {
+            assert false
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+    }
+    assert e5
+}
+
+test "header_rejects_data_out_of_bounds_and_invalid_region_tag" {
+    // INT32 count=2 in a 4-byte store
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36u64)
+    b.push_bytes([0x8Eu8, 0xADu8, 0xE8u8, 1u8])
+    b.push_u32_be(0u32)
+    b.push_u32_be(1u32)
+    b.push_u32_be(4u32)
+    b.push_u32_be(TAG_FILESIZES)
+    b.push_u32_be(4u32)
+    b.push_u32_be(0u32)
+    b.push_u32_be(2u32)
+    b.push_u32_be(0u32)
+    let saw_oob: bool = false
+    let _ = HeaderView.parse(b.view_of(), false) catch {
+        RpmError.EntryDataOutOfBounds { tag, needed, store_size, .. } => {
+            assert tag == TAG_FILESIZES && needed == 8u64 && store_size == 4u64
+            saw_oob = true
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+        _ => {
+            assert false
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+    }
+    assert saw_oob
+
+    // Corrupted region trailer (positive offset instead of negative)
+    let hb: RpmHeaderBuilder = RpmHeaderBuilder.new()
+    let bad_trailer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    bad_trailer.push_u32_be(TAG_HEADERIMMUTABLE)
+    bad_trailer.push_u32_be(7u32)
+    bad_trailer.push_u32_be(16u32) // positive! invalid!
+    bad_trailer.push_u32_be(16u32)
+    hb.add_bin(TAG_HEADERIMMUTABLE, bad_trailer.view_of())?
+    let raw: Vec<u8> = hb.build(.None, false)?
+    let hv: HeaderView = HeaderView.parse(raw.view_of(), false)?
+    let saw_reg: bool = false
+    let _ = hv.region_info() catch {
+        RpmError.InvalidRegionTag { tag } => {
+            assert tag == TAG_HEADERIMMUTABLE
+            saw_reg = true
+            .None
+        },
+        _ => {
+            assert false
+            .None
+        },
+    }
+    assert saw_reg
+}
+
+test "file_entry_iter_dirs_symlinks_digests_and_flags" {
+    let w: RpmWriter = RpmWriter.new("nginx", "1.26.2", "1.el9", "BSD-2-Clause", "x86_64", "HTTP server")?
+    w.set_epoch(1u32)?
+    w.set_file_digest_algorithm(.Sha2_256)
+    let d1: Vec<u8> = hex64(97u8) // 'a' * 64
+    let d2: Vec<u8> = hex64(98u8) // 'b' * 64
+
+    w.add_file(
+        "/usr/sbin/",
+        "nginx",
+        1_240_000u32,
+        FileMode.regular(0o755u16),
+        1_730_000_000u32,
+        FileFlags.from_raw(0u32),
+        d1.view_of(),
+        "",
+        "root",
+        "root",
+    )
+    w.add_file(
+        "/etc/nginx/",
+        "nginx.conf",
+        2_450u32,
+        FileMode.regular(0o644u16),
+        1_730_000_100u32,
+        FileFlags.from_raw(FILE_FLAG_CONFIG | FILE_FLAG_NOREPLACE),
+        d2.view_of(),
+        "",
+        "nginx",
+        "nginx",
+    )
+    // Back to /usr/sbin/ to exercise non-monotonic dir index lookup!
+    w.add_file(
+        "/usr/sbin/",
+        "nginx-current",
+        5u32,
+        FileMode.symlink(0o777u16),
+        1_730_000_200u32,
+        FileFlags.from_raw(0u32),
+        "",
+        "nginx",
+        "root",
+        "root",
+    )
+    w.add_file(
+        "/var/log/nginx/",
+        "access.log",
+        0u32,
+        FileMode.regular(0u16),
+        1_730_000_300u32,
+        FileFlags.from_raw(FILE_FLAG_GHOST),
+        "",
+        "",
+        "nginx",
+        "nginx",
+    )
+
+    let raw: Vec<u8> = w.finish("cpio-stub")?
+    let pkg: RpmPackageView = RpmPackageView.parse(raw.view_of())?
+    assert pkg.epoch()? == 1u32
+    assert pkg.file_digest_algorithm()? == .Sha2_256
+
+    let fit: FileEntryIter = pkg.files()?
+    assert fit.len() == 4u32
+
+    let .Some(f0) = fit.next()? else { assert false }
+    assert slice_eq(f0.dir, "/usr/sbin/")
+    assert slice_eq(f0.basename, "nginx")
+    assert f0.size == 1_240_000u64
+    assert f0.mode.file_type() == .Regular
+    assert f0.mode.permissions() == 0o755u16
+    assert slice_eq(f0.digest, d1.view_of())
+    assert slice_eq(f0.user, "root")
+
+    let .Some(f1) = fit.next()? else { assert false }
+    assert slice_eq(f1.dir, "/etc/nginx/")
+    assert slice_eq(f1.basename, "nginx.conf")
+    assert f1.flags.is_config() && f1.flags.is_noreplace()
+    assert slice_eq(f1.digest, d2.view_of())
+    assert slice_eq(f1.user, "nginx")
+    assert slice_eq(f1.group, "nginx")
+
+    let .Some(f2) = fit.next()? else { assert false }
+    assert slice_eq(f2.dir, "/usr/sbin/")
+    assert slice_eq(f2.basename, "nginx-current")
+    assert f2.mode.file_type() == .SymbolicLink
+    assert slice_eq(f2.linkto, "nginx")
+    assert f2.digest.len() == 0u64
+
+    let .Some(f3) = fit.next()? else { assert false }
+    assert slice_eq(f3.dir, "/var/log/nginx/")
+    assert slice_eq(f3.basename, "access.log")
+    assert f3.flags.is_ghost()
+    assert fit.next()? is .None
+}
+
+test "file_entry_iter_long_filesizes_64bit_and_md5_default" {
+    let hb: RpmHeaderBuilder = RpmHeaderBuilder.new()
+    hb.add_string(TAG_NAME, "huge-data")?
+    hb.add_string(TAG_VERSION, "2.0")?
+    hb.add_string(TAG_RELEASE, "1")?
+    hb.add_u64(TAG_LONGSIZE, 5_000_000_000u64)?
+    hb.add_u64_array(TAG_LONGFILESIZES, [5_000_000_000u64])?
+    hb.add_u16_array(TAG_FILEMODES, [FileMode.regular(0o644u16).raw])?
+    hb.add_u32_array(TAG_DIRINDEXES, [0u32])?
+    hb.add_string_array_nul(TAG_BASENAMES, "weights.bin\0", 1u32)?
+    hb.add_string_array_nul(TAG_DIRNAMES, "/opt/models/\0", 1u32)?
+    let md5_hex: Vec<u8> = hex32(102u8) // 32 'f'
+    let dg_packed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(33u64)
+    dg_packed.push_bytes(md5_hex.view_of())
+    dg_packed.push_byte(0u8)
+    hb.add_string_array_nul(TAG_FILEDIGESTS, dg_packed.view_of(), 1u32)?
+
+    let raw: Vec<u8> = hb.build(.Some(TAG_HEADERIMMUTABLE), false)?
+    let hv: HeaderView = HeaderView.parse(raw.view_of(), false)?
+    let fit: FileEntryIter = hv.files()?
+    let .Some(f0) = fit.next()? else { assert false }
+    assert f0.size == 5_000_000_000u64
+    assert f0.digest_algo == .Md5
+    assert slice_eq(f0.digest, md5_hex.view_of())
+    assert slice_eq(f0.dir, "/opt/models/")
+    assert slice_eq(f0.basename, "weights.bin")
+}
+
+test "file_entry_iter_rejects_bad_symlink_digest_and_dir_index" {
+    // 1. Symlink size mismatch
+    let w1: RpmWriter = RpmWriter.new("badlink", "1.0", "1", "MIT", "noarch", "bad")?
+    w1.add_file("/bin/", "sh", 999u32, FileMode.symlink(0o777u16), 0u32, FileFlags.from_raw(0u32), "", "bash", "root", "root")
+    let raw1: Vec<u8> = w1.finish([])?
+    let pkg1: RpmPackageView = RpmPackageView.parse(raw1.view_of())?
+    let it1: FileEntryIter = pkg1.files()?
+    let saw_sym_mismatch: bool = false
+    let _ = it1.next() catch {
+        RpmError.SymlinkSizeMismatch { declared, target_len, .. } => {
+            assert declared == 999u64 && target_len == 4u64
+            saw_sym_mismatch = true
+            .None
+        },
+        _ => {
+            assert false
+            .None
+        },
+    }
+    assert saw_sym_mismatch
+
+    // 2. Empty symlink target
+    let w2: RpmWriter = RpmWriter.new("emptylink", "1.0", "1", "MIT", "noarch", "bad")?
+    w2.add_file("/bin/", "sh", 0u32, FileMode.symlink(0o777u16), 0u32, FileFlags.from_raw(0u32), "", "", "root", "root")
+    let raw2: Vec<u8> = w2.finish([])?
+    let pkg2: RpmPackageView = RpmPackageView.parse(raw2.view_of())?
+    let it2: FileEntryIter = pkg2.files()?
+    let saw_empty_sym: bool = false
+    let _ = it2.next() catch {
+        RpmError.EmptySymlinkTarget { index } => {
+            assert index == 0u32
+            saw_empty_sym = true
+            .None
+        },
+        _ => {
+            assert false
+            .None
+        },
+    }
+    assert saw_empty_sym
+
+    // 3. Invalid digest length (SHA-256 expects 64 hex chars, got 10)
+    let w3: RpmWriter = RpmWriter.new("baddig", "1.0", "1", "MIT", "noarch", "bad")?
+    w3.set_file_digest_algorithm(.Sha2_256)
+    w3.add_file("/bin/", "app", 10u32, FileMode.regular(0o755u16), 0u32, FileFlags.from_raw(0u32), "0123456789", "", "root", "root")
+    let raw3: Vec<u8> = w3.finish([])?
+    let pkg3: RpmPackageView = RpmPackageView.parse(raw3.view_of())?
+    let it3: FileEntryIter = pkg3.files()?
+    let saw_bad_dig: bool = false
+    let _ = it3.next() catch {
+        RpmError.InvalidDigestLength { expected, actual, .. } => {
+            assert expected == 64u64 && actual == 10u64
+            saw_bad_dig = true
+            .None
+        },
+        _ => {
+            assert false
+            .None
+        },
+    }
+    assert saw_bad_dig
+
+    // 4. Out-of-bounds DIRINDEX
+    let hb: RpmHeaderBuilder = RpmHeaderBuilder.new()
+    hb.add_u32_array(TAG_FILESIZES, [10u32])?
+    hb.add_u16_array(TAG_FILEMODES, [FileMode.regular(0o644u16).raw])?
+    hb.add_u32_array(TAG_DIRINDEXES, [5u32])? // dirnames only has 1 entry!
+    hb.add_string_array_nul(TAG_BASENAMES, "foo\0", 1u32)?
+    hb.add_string_array_nul(TAG_DIRNAMES, "/usr/\0", 1u32)?
+    let raw4: Vec<u8> = hb.build(.None, false)?
+    let hv4: HeaderView = HeaderView.parse(raw4.view_of(), false)?
+    let it4: FileEntryIter = hv4.files()?
+    let saw_bad_dir: bool = false
+    let _ = it4.next() catch {
+        RpmError.InvalidDirIndex { index, dir_count } => {
+            assert index == 5u32 && dir_count == 1u32
+            saw_bad_dir = true
+            .None
+        },
+        _ => {
+            assert false
+            .None
+        },
+    }
+    assert saw_bad_dir
+}
+
+test "dependency_iter_and_changelog_iter_full" {
+    let w: RpmWriter = RpmWriter.new("postgresql-server", "16.4", "2.el9", "PostgreSQL", "x86_64", "SQL database")?
+    w.add_require("glibc", "2.34", DependencyFlags.from_raw(DEP_GE))
+    w.add_require("openssl-libs", "3.0.7", DependencyFlags.from_raw(DEP_GE))
+    w.add_require("/bin/sh", "", DependencyFlags.from_raw(DEP_INTERP | DEP_SCRIPT_PRE))
+    w.add_provide("postgresql-server", "16.4-2.el9", DependencyFlags.from_raw(DEP_EQUAL))
+    w.add_provide("postgresql-server(x86-64)", "16.4-2.el9", DependencyFlags.from_raw(DEP_EQUAL))
+
+    // Also add Conflicts & Obsoletes directly on header builder
+    w.header.add_string_array_nul(TAG_CONFLICTNAME, "postgresql-legacy\0", 1u32)?
+    w.header.add_u32_array(TAG_CONFLICTFLAGS, [DEP_LESS])?
+    w.header.add_string_array_nul(TAG_CONFLICTVERSION, "15.0\0", 1u32)?
+    w.header.add_string_array_nul(TAG_OBSOLETENAME, "postgresql15-server\0", 1u32)?
+    w.header.add_u32_array(TAG_OBSOLETEFLAGS, [DEP_LE])?
+    w.header.add_string_array_nul(TAG_OBSOLETEVERSION, "15.9\0", 1u32)?
+
+    w.add_changelog(1_730_000_000u32, "Dev <dev@example.org> - 16.4-2", "- Rebuild for OpenSSL 3.2")
+    w.add_changelog(1_720_000_000u32, "Dev <dev@example.org> - 16.4-1", "- Update to 16.4")
+
+    let raw: Vec<u8> = w.finish("PG-PAYLOAD")?
+    let pkg: RpmPackageView = RpmPackageView.parse(raw.view_of())?
+
+    let reqs: DependencyIter = pkg.requires()?
+    assert reqs.len() == 3u32
+    let .Some(r0) = reqs.next() else { assert false }
+    assert slice_eq(r0.name, "glibc")
+    assert slice_eq(r0.version, "2.34")
+    assert slice_eq(r0.flags.comparator_bytes(), ">=")
+    let .Some(r1) = reqs.next() else { assert false }
+    assert slice_eq(r1.name, "openssl-libs")
+    let .Some(r2) = reqs.next() else { assert false }
+    assert slice_eq(r2.name, "/bin/sh")
+    assert r2.flags.has(DEP_INTERP | DEP_SCRIPT_PRE)
+    assert slice_eq(r2.flags.comparator_bytes(), "")
+    assert reqs.next() is .None
+
+    let provs: DependencyIter = pkg.provides()?
+    assert provs.len() == 2u32
+    let .Some(p0) = provs.next() else { assert false }
+    assert slice_eq(p0.name, "postgresql-server")
+    assert slice_eq(p0.flags.comparator_bytes(), "=")
+
+    let confs: DependencyIter = pkg.conflicts()?
+    let .Some(c0) = confs.next() else { assert false }
+    assert slice_eq(c0.name, "postgresql-legacy")
+    assert slice_eq(c0.flags.comparator_bytes(), "<")
+
+    let obss: DependencyIter = pkg.obsoletes()?
+    let .Some(o0) = obss.next() else { assert false }
+    assert slice_eq(o0.name, "postgresql15-server")
+    assert slice_eq(o0.flags.comparator_bytes(), "<=")
+
+    // Absent weak deps return empty iterator
+    assert pkg.recommends()?.len() == 0u32
+    assert pkg.suggests()?.len() == 0u32
+
+    let cl: ChangelogIter = pkg.changelog()?
+    assert cl.len() == 2u32
+    let .Some(cl0) = cl.next() else { assert false }
+    assert cl0.timestamp == 1_730_000_000u32
+    assert slice_eq(cl0.name, "Dev <dev@example.org> - 16.4-2")
+    assert slice_eq(cl0.text, "- Rebuild for OpenSSL 3.2")
+    let .Some(cl1) = cl.next() else { assert false }
+    assert cl1.timestamp == 1_720_000_000u32
+    assert cl.next() is .None
+}
+
+test "source_package_detection_and_tag_errors" {
+    let w: RpmWriter = RpmWriter.new("foo", "1.0", "1", "MIT", "x86_64", "src test")?
+    w.header.add_u32(TAG_SOURCEPACKAGE, 1u32)?
+    let raw: Vec<u8> = w.finish([])?
+    let pkg: RpmPackageView = RpmPackageView.parse(raw.view_of())?
+    assert pkg.is_source_package()
+    assert pkg.epoch_or_zero()? == 0u32
+
+    // TagNotFound on missing epoch
+    let saw_nf: bool = false
+    let _ = pkg.epoch() catch {
+        RpmError.TagNotFound { tag } => {
+            assert tag == TAG_EPOCH
+            saw_nf = true
+            0u32
+        },
+        _ => {
+            assert false
+            0u32
+        },
+    }
+    assert saw_nf
+
+    // UnexpectedTagType reading STRING TAG_NAME as u32
+    let saw_ut: bool = false
+    let _ = pkg.header.get_u32(TAG_NAME) catch {
+        RpmError.UnexpectedTagType { tag, expected, actual } => {
+            assert tag == TAG_NAME && expected == 4u32 && actual == 6u32
+            saw_ut = true
+            0u32
+        },
+        _ => {
+            assert false
+            0u32
+        },
+    }
+    assert saw_ut
+}
+
+test "header_builder_rejects_duplicate_tag" {
+    let b: RpmHeaderBuilder = RpmHeaderBuilder.new()
+    b.add_string(TAG_NAME, "first")?
+    let saw_dup: bool = false
+    b.add_string(TAG_NAME, "second") catch {
+        RpmError.DuplicateTag { tag } => {
+            assert tag == TAG_NAME
+            saw_dup = true
+        },
+        _ => assert false,
+    }
+    assert saw_dup
+}
+
+test "header_string_compat_single_array_and_empty_items" {
+    let b: RpmHeaderBuilder = RpmHeaderBuilder.new()
+    // Length-1 STRING_ARRAY (like PAYLOADSHA256) readable via get_string
+    b.add_string_array_nul(TAG_PAYLOADSHA256, "deadbeef\0", 1u32)?
+    // Single STRING (like PREINPROG) iterable via iter_string_array
+    b.add_string(TAG_PREINPROG, "/bin/sh")?
+    // STRING_ARRAY containing empty strings
+    b.add_string_array_nul(TAG_FILELINKTOS, "\0\0target\0\0", 4u32)?
+    // Multi-locale I18NSTRING
+    let raw_i18n: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    raw_i18n.push_bytes("English\0Deutsch\0")
+    b.add_string_array_nul(TAG_HEADERI18NTABLE, "C\0de\0", 2u32)?
+    b.add_i18n_string(TAG_SUMMARY, "Default summary")?
+
+    let raw: Vec<u8> = b.build(.None, false)?
+    let hv: HeaderView = HeaderView.parse(raw.view_of(), false)?
+    assert slice_eq(hv.get_string(TAG_PAYLOADSHA256)?, "deadbeef")
+
+    let prog_it: StringArrayIter = hv.iter_string_array(TAG_PREINPROG)?
+    assert prog_it.len() == 1u32
+    let .Some(p0) = prog_it.next() else { assert false }
+    assert slice_eq(p0, "/bin/sh")
+    assert prog_it.next() is .None
+
+    let link_it: StringArrayIter = hv.iter_string_array(TAG_FILELINKTOS)?
+    assert link_it.len() == 4u32
+    let .Some(l0) = link_it.next() else { assert false }
+    assert l0.len() == 0u64
+    let .Some(l1) = link_it.next() else { assert false }
+    assert l1.len() == 0u64
+    let .Some(l2) = link_it.next() else { assert false }
+    assert slice_eq(l2, "target")
+    let .Some(l3) = link_it.next() else { assert false }
+    assert l3.len() == 0u64
+}
+
+test "header_rejects_misaligned_int16_int64_and_limits" {
+    // 1. Misaligned INT16 at offset 1
+    let b1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36u64)
+    b1.push_bytes([0x8Eu8, 0xADu8, 0xE8u8, 1u8])
+    b1.push_u32_be(0u32)
+    b1.push_u32_be(1u32)
+    b1.push_u32_be(4u32)
+    b1.push_u32_be(TAG_FILEMODES)
+    b1.push_u32_be(3u32) // INT16
+    b1.push_u32_be(1u32) // NOT % 2
+    b1.push_u32_be(1u32)
+    b1.push_u32_be(0u32)
+    let ok1: bool = false
+    let _ = HeaderView.parse(b1.view_of(), false) catch {
+        RpmError.UnalignedEntryOffset { alignment, .. } => {
+            assert alignment == 2u64
+            ok1 = true
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+        _ => {
+            assert false
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+    }
+    assert ok1
+
+    // 2. Misaligned INT64 at offset 4
+    let b2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    b2.push_bytes([0x8Eu8, 0xADu8, 0xE8u8, 1u8])
+    b2.push_u32_be(0u32)
+    b2.push_u32_be(1u32)
+    b2.push_u32_be(16u32)
+    b2.push_u32_be(TAG_LONGSIZE)
+    b2.push_u32_be(5u32) // INT64
+    b2.push_u32_be(4u32) // NOT % 8
+    b2.push_u32_be(1u32)
+    b2.push_u64_be(0u64)
+    b2.push_u64_be(0u64)
+    let ok2: bool = false
+    let _ = HeaderView.parse(b2.view_of(), false) catch {
+        RpmError.UnalignedEntryOffset { alignment, .. } => {
+            assert alignment == 8u64
+            ok2 = true
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+        _ => {
+            assert false
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+    }
+    assert ok2
+
+    // 3. DataSizeLimitExceeded
+    let b3: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    b3.push_bytes([0x8Eu8, 0xADu8, 0xE8u8, 1u8])
+    b3.push_u32_be(0u32)
+    b3.push_u32_be(0u32)
+    b3.push_u32_be(HEADER_MAX_DATA_SIZE + 1u32)
+    let ok3: bool = false
+    let _ = HeaderView.parse(b3.view_of(), false) catch {
+        RpmError.DataSizeLimitExceeded { .. } => {
+            ok3 = true
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+        _ => {
+            assert false
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+    }
+    assert ok3
+
+    // 4. ArrayItemCountLimitExceeded
+    let b4: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    b4.push_bytes([0x8Eu8, 0xADu8, 0xE8u8, 1u8])
+    b4.push_u32_be(0u32)
+    b4.push_u32_be(1u32)
+    b4.push_u32_be(0u32)
+    b4.push_u32_be(TAG_FILESIZES)
+    b4.push_u32_be(2u32) // INT8
+    b4.push_u32_be(0u32)
+    b4.push_u32_be(HEADER_MAX_ARRAY_ITEMS + 1u32)
+    let ok4: bool = false
+    let _ = HeaderView.parse(b4.view_of(), false) catch {
+        RpmError.ArrayItemCountLimitExceeded { tag, .. } => {
+            assert tag == TAG_FILESIZES
+            ok4 = true
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+        _ => {
+            assert false
+            HeaderView { raw: [], index_count: 0u32, data_size: 0u32, store_offset: 16u64, is_signature: false }
+        },
+    }
+    assert ok4
+}
+
+test "package_rejects_truncation_inside_signature_padding" {
+    let w: RpmWriter = RpmWriter.new("padcut", "1.0", "1", "MIT", "noarch", "cut")?
+    w.sig.add_bin(SIGTAG_MD5, [1u8, 2u8, 3u8])? // forces non-zero padding
+    let full: Vec<u8> = w.finish("DATA")?
+    let pkg: RpmPackageView = RpmPackageView.parse(full.view_of())?
+    let segs: PackageSegmentOffsets = pkg.segment_offsets()
+    assert segs.signature_padding > 0u64
+
+    // Truncate right in the middle of the signature padding before main header
+    let cut: [u8] = full.view_of()[0u64..segs.header - 1u64]
+    let saw_trunc: bool = false
+    let _ = RpmPackageView.parse(cut) catch {
+        RpmError.Truncated { .. } => {
+            saw_trunc = true
+            pkg
+        },
+        _ => {
+            assert false
+            pkg
+        },
+    }
+    assert saw_trunc
+}
+
+test "file_entry_iter_rejects_inconsistent_lengths_and_unknown_algo" {
+    // 1. Mismatched BASENAMES (2) vs FILESIZES (1)
+    let hb1: RpmHeaderBuilder = RpmHeaderBuilder.new()
+    hb1.add_string_array_nul(TAG_BASENAMES, "a\0b\0", 2u32)?
+    hb1.add_string_array_nul(TAG_DIRNAMES, "/usr/\0", 1u32)?
+    hb1.add_u32_array(TAG_DIRINDEXES, [0u32, 0u32])?
+    hb1.add_u16_array(TAG_FILEMODES, [FileMode.regular(0o644u16).raw, FileMode.regular(0o644u16).raw])?
+    hb1.add_u32_array(TAG_FILESIZES, [10u32])? // only 1!
+    let r1: Vec<u8> = hb1.build(.None, false)?
+    let h1: HeaderView = HeaderView.parse(r1.view_of(), false)?
+    let saw_inc: bool = false
+    let _ = h1.files() catch {
+        RpmError.InconsistentTagArrayLengths => {
+            saw_inc = true
+            empty_file_iter()
+        },
+        _ => {
+            assert false
+            empty_file_iter()
+        },
+    }
+    assert saw_inc
+
+    // 2. Unknown FILEDIGESTALGO = 99
+    let hb2: RpmHeaderBuilder = RpmHeaderBuilder.new()
+    hb2.add_u32(TAG_FILEDIGESTALGO, 99u32)?
+    let r2: Vec<u8> = hb2.build(.None, false)?
+    let h2: HeaderView = HeaderView.parse(r2.view_of(), false)?
+    let saw_algo: bool = false
+    let _ = h2.files() catch {
+        RpmError.UnknownDigestAlgorithm { raw_algo } => {
+            assert raw_algo == 99u32
+            saw_algo = true
+            empty_file_iter()
+        },
+        _ => {
+            assert false
+            empty_file_iter()
+        },
+    }
+    assert saw_algo
+}
+
+test "package_64bit_sig_longsize_longarchivesize_and_longsize" {
+    let w: RpmWriter = RpmWriter.new("bigpkg", "4.0", "1", "Apache-2.0", "x86_64", "Big 64-bit sizes")?
+    w.sig.add_u64(SIGTAG_LONGSIZE, 6_000_000_000u64)?
+    w.sig.add_u64(SIGTAG_LONGARCHIVESIZE, 5_500_000_000u64)?
+    w.header.add_u64(TAG_LONGSIZE, 8_000_000_000u64)?
+    let raw: Vec<u8> = w.finish("STUB")?
+    let pkg: RpmPackageView = RpmPackageView.parse(raw.view_of())?
+    assert pkg.sig_size()? == 6_000_000_000u64
+    assert pkg.sig_payload_size()? == 5_500_000_000u64
+    assert pkg.installed_size()? == 8_000_000_000u64
+}
+
+test "legacy_source_package_heuristic_empty_dirname" {
+    let w: RpmWriter = RpmWriter.new("legacy-src", "1.0", "1", "MIT", "noarch", "Legacy SRPM")?
+    w.add_file("", "legacy.spec", 512u32, FileMode.regular(0o644u16), 0u32, FileFlags.from_raw(FILE_FLAG_SPECFILE), "", "", "root", "root")
+    let raw: Vec<u8> = w.finish([])?
+    let pkg: RpmPackageView = RpmPackageView.parse(raw.view_of())?
+    assert pkg.is_source_package()
+}

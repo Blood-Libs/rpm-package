@@ -1,0 +1,365 @@
+/// Canonical Linux RPM version comparison (`rpmvercmp`), zero-copy EVR
+/// (`[epoch:]version[-release]`), and NEVRA (`name-[epoch:]version-release.arch`)
+/// parsers and comparators.
+///
+/// Matches upstream `librpm` (`rpmvercmp`) and `rpm-version 0.5` byte-for-byte,
+/// including tilde (`~`) pre-release ordering, caret (`^`) snapshot ordering,
+/// leading-zero stripping on numeric segments, numeric > alpha precedence, and
+/// ignoring non-alphanumeric separator runs — all with zero heap allocations
+/// (`@budget(max_heap_allocs: 0)`).
+namespace rpm_package
+
+/// Ordering result returned by `rpmvercmp`, `compare_evr`, and `compare_nevra`.
+@derive(Copy, Eq, Show)
+pub enum CmpOrder {
+    Less
+    Equal
+    Greater
+}
+
+/// Convert `CmpOrder` to the classic C `rpmvercmp` integer (`-1`, `0`, or `+1`).
+@inline(always)
+pub fn CmpOrder.to_i32(o: CmpOrder) -> i32 {
+    match o {
+        .Less => -1i32,
+        .Equal => 0i32,
+        .Greater => 1i32,
+    }
+}
+
+@inline(always)
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline(always)
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+@inline(always)
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_digit(b) || is_ascii_alpha(b)
+}
+
+@inline(always)
+priv fn cmp_bytes_lex(a: [u8], a_start: u64, a_end: u64, b: [u8], b_start: u64, b_end: u64) -> CmpOrder {
+    let alen: u64 = a_end - a_start
+    let blen: u64 = b_end - b_start
+    let min_len: u64 = if alen < blen { alen } else { blen }
+    let i: u64 = 0u64
+    while i < min_len {
+        let ca: u8 = a[a_start + i]
+        let cb: u8 = b[b_start + i]
+        if ca < cb {
+            return .Less
+        }
+        if ca > cb {
+            return .Greater
+        }
+        i += 1u64
+    }
+    if alen < blen {
+        .Less
+    } else if alen > blen {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Canonical RPM `rpmvercmp` algorithm over two ASCII/UTF-8 version component byte slices.
+///
+/// Rules (exact parity with `librpm` and `rpm-version`):
+/// - Identical slices compare `.Equal`.
+/// - Non-alphanumeric characters other than `~` and `^` act solely as segment separators.
+/// - `~` sorts strictly older than everything (even empty end-of-string), enabling `1.0~rc1 < 1.0`.
+/// - `^` sorts strictly newer than the base release (`1.0 < 1.0^git1`) but older than any
+///   non-caret continuation (`1.0^git1 < 1.0.1`).
+/// - Numeric segments strip leading `'0'`s and compare by length first, then ASCII digits.
+/// - Numeric segments always sort newer than alphabetic segments (`1.0.1 > 1.0.a`).
+/// - Alphabetic segments compare lexicographically by ASCII byte value.
+pub fn rpmvercmp(a: [u8], b: [u8]) -> CmpOrder {
+    if slice_eq(a, b) {
+        return .Equal
+    }
+
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+
+    loop {
+        // 1. Skip leading separator bytes (not ASCII alnum, not '~', not '^').
+        while ia < na && !is_ascii_alnum(a[ia]) && a[ia] != 126u8 && a[ia] != 94u8 {
+            ia += 1u64
+        }
+        while ib < nb && !is_ascii_alnum(b[ib]) && b[ib] != 126u8 && b[ib] != 94u8 {
+            ib += 1u64
+        }
+
+        // 2. Handle tilde ('~' = 126): sorts before everything, including end-of-string.
+        let a_tilde: bool = ia < na && a[ia] == 126u8
+        let b_tilde: bool = ib < nb && b[ib] == 126u8
+        if a_tilde || b_tilde {
+            if !a_tilde {
+                return .Greater
+            }
+            if !b_tilde {
+                return .Less
+            }
+            ia += 1u64
+            ib += 1u64
+            continue
+        }
+
+        // 3. Handle caret ('^' = 94): sorts newer than end-of-string, older than other tokens.
+        let a_caret: bool = ia < na && a[ia] == 94u8
+        let b_caret: bool = ib < nb && b[ib] == 94u8
+        if a_caret || b_caret {
+            if !a_caret {
+                return if ia >= na { .Less } else { .Greater }
+            }
+            if !b_caret {
+                return if ib >= nb { .Greater } else { .Less }
+            }
+            ia += 1u64
+            ib += 1u64
+            continue
+        }
+
+        // 4. Stop once either string reaches end.
+        if ia >= na || ib >= nb {
+            break
+        }
+
+        // 5. Extract contiguous numeric or alphabetic segment from each side.
+        if is_ascii_digit(a[ia]) {
+            if !is_ascii_digit(b[ib]) {
+                // Numeric segment always sorts greater than alphabetic segment.
+                return .Greater
+            }
+            let a_seg_start: u64 = ia
+            while ia < na && is_ascii_digit(a[ia]) {
+                ia += 1u64
+            }
+            let b_seg_start: u64 = ib
+            while ib < nb && is_ascii_digit(b[ib]) {
+                ib += 1u64
+            }
+
+            // Strip leading ASCII '0' (48) from both digit runs.
+            let a_trim: u64 = a_seg_start
+            while a_trim < ia && a[a_trim] == 48u8 {
+                a_trim += 1u64
+            }
+            let b_trim: u64 = b_seg_start
+            while b_trim < ib && b[b_trim] == 48u8 {
+                b_trim += 1u64
+            }
+
+            let a_digits: u64 = ia - a_trim
+            let b_digits: u64 = ib - b_trim
+            if a_digits > b_digits {
+                return .Greater
+            }
+            if a_digits < b_digits {
+                return .Less
+            }
+            let ord: CmpOrder = cmp_bytes_lex(a, a_trim, ia, b, b_trim, ib)
+            if ord != .Equal {
+                return ord
+            }
+        } else {
+            if is_ascii_digit(b[ib]) {
+                return .Less
+            }
+            let a_seg_start: u64 = ia
+            while ia < na && is_ascii_alpha(a[ia]) {
+                ia += 1u64
+            }
+            let b_seg_start: u64 = ib
+            while ib < nb && is_ascii_alpha(b[ib]) {
+                ib += 1u64
+            }
+            let ord: CmpOrder = cmp_bytes_lex(a, a_seg_start, ia, b, b_seg_start, ib)
+            if ord != .Equal {
+                return ord
+            }
+        }
+    }
+
+    // 6. Whatever remains determines ordering (longer remainder wins).
+    let rem_a: u64 = na - ia
+    let rem_b: u64 = nb - ib
+    if rem_a == 0u64 && rem_b == 0u64 {
+        .Equal
+    } else if rem_a > 0u64 {
+        .Greater
+    } else {
+        .Less
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Copy EVR (`[epoch:]version[-release]`) & NEVRA Parsers + Comparators
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of an RPM `[epoch:]version[-release]` tuple.
+@derive(Copy, Eq)
+pub struct EvrView {
+    pub epoch: [u8]
+    pub version: [u8]
+    pub release: [u8]
+}
+
+/// Construct an `EvrView` from component byte slices.
+@inline(always)
+pub fn EvrView.new(epoch: [u8], version: [u8], release: [u8]) -> EvrView from { epoch, version, release } {
+    EvrView { epoch, version, release }
+}
+
+/// Parse an `[epoch:]version[-release]` string into a zero-copy `EvrView`
+/// (exact parity with `rpm-version::Evr::parse_values`).
+pub fn EvrView.parse(s: [u8]) -> EvrView from { s } {
+    let n: u64 = s.len()
+    let colon_pos: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        if s[i] == 58u8 {
+            colon_pos = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+
+    let epoch: [u8] = []
+    let vr_start: u64 = 0u64
+    if colon_pos is .Some(c) {
+        epoch = s[0u64..c]
+        vr_start = c + 1u64
+    }
+
+    let dash_pos: Option<u64> = .None
+    let j: u64 = vr_start
+    while j < n {
+        if s[j] == 45u8 {
+            dash_pos = .Some(j)
+            break
+        }
+        j += 1u64
+    }
+
+    if dash_pos is .Some(d) {
+        EvrView {
+            epoch,
+            version: s[vr_start..d],
+            release: s[d + 1u64..n],
+        }
+    } else {
+        EvrView {
+            epoch,
+            version: s[vr_start..n],
+            release: [],
+        }
+    }
+}
+
+/// Compare two `EvrView` values using canonical RPM semantics (empty epoch equals `"0"`).
+pub fn compare_evr(a: EvrView, b: EvrView) -> CmpOrder {
+    let ep_a: [u8] = if a.epoch.len() == 0u64 { "0" } else { a.epoch }
+    let ep_b: [u8] = if b.epoch.len() == 0u64 { "0" } else { b.epoch }
+    let ec: CmpOrder = rpmvercmp(ep_a, ep_b)
+    if ec != .Equal {
+        return ec
+    }
+    let vc: CmpOrder = rpmvercmp(a.version, b.version)
+    if vc != .Equal {
+        return vc
+    }
+    rpmvercmp(a.release, b.release)
+}
+
+/// Parse and compare two `[epoch:]version[-release]` byte slices in zero heap allocations.
+@inline(always)
+pub fn compare_evr_bytes(a: [u8], b: [u8]) -> CmpOrder {
+    compare_evr(EvrView.parse(a), EvrView.parse(b))
+}
+
+/// Zero-copy view of an RPM `name-[epoch:]version-release.arch` identifier.
+@derive(Copy, Eq)
+pub struct NevraView {
+    pub name: [u8]
+    pub evr: EvrView
+    pub arch: [u8]
+}
+
+@inline(always)
+priv fn rfind_byte(s: [u8], end: u64, needle: u8) -> Option<u64> {
+    let i: u64 = end
+    while i > 0u64 {
+        i -= 1u64
+        if s[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Parse a `name-[epoch:]version-release.arch` string into a zero-copy `NevraView`
+/// (exact parity with `rpm-version::Nevra::parse_values`).
+pub fn NevraView.parse(s: [u8]) -> NevraView from { s } {
+    let n: u64 = s.len()
+    let nevr_end: u64 = n
+    let arch: [u8] = []
+    if rfind_byte(s, n, 46u8) is .Some(dot) {
+        nevr_end = dot
+        arch = s[dot + 1u64..n]
+    }
+
+    let nev_end: u64 = nevr_end
+    let release: [u8] = []
+    if rfind_byte(s, nevr_end, 45u8) is .Some(dash1) {
+        nev_end = dash1
+        release = s[dash1 + 1u64..nevr_end]
+    }
+
+    let name: [u8] = s[0u64..nev_end]
+    let ve_start: u64 = nev_end
+    let ve_end: u64 = nev_end
+    if rfind_byte(s, nev_end, 45u8) is .Some(dash2) {
+        name = s[0u64..dash2]
+        ve_start = dash2 + 1u64
+    }
+
+    let epoch: [u8] = []
+    let version: [u8] = s[ve_start..ve_end]
+    let k: u64 = ve_start
+    while k < ve_end {
+        if s[k] == 58u8 {
+            epoch = s[ve_start..k]
+            version = s[k + 1u64..ve_end]
+            break
+        }
+        k += 1u64
+    }
+
+    NevraView {
+        name,
+        evr: EvrView { epoch, version, release },
+        arch,
+    }
+}
+
+/// Compare two `NevraView` values by `(name, evr, arch)` using `rpmvercmp`.
+pub fn compare_nevra(a: NevraView, b: NevraView) -> CmpOrder {
+    let nc: CmpOrder = rpmvercmp(a.name, b.name)
+    if nc != .Equal {
+        return nc
+    }
+    let ec: CmpOrder = compare_evr(a.evr, b.evr)
+    if ec != .Equal {
+        return ec
+    }
+    rpmvercmp(a.arch, b.arch)
+}

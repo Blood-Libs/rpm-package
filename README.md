@@ -1,0 +1,102 @@
+# `rpm_package` (`Blood-Libs/rpm-package`)
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/rpm-package@v0.1.0 --name rpm_package` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Pure Blood (`v0.0.26`) zero-allocation binary codec for **Linux RPM v3 / v4 packages**
+(Red Hat / Fedora / RHEL / Rocky / Alma / openSUSE) — 96-byte Lead (`0xEDABEEDB`),
+Signature Header (with 8-byte alignment padding) & Main Header (`0x8EADE801`), all 10 RPM
+tag data types (`NULL`, `CHAR`, `INT8`, `INT16`, `INT32`, `INT64`, `STRING`, `BIN`,
+`STRING_ARRAY`, `I18NSTRING`), 110+ official tags, immutable/signature region trailers
+(`HEADERSIGNATURES = 62`, `HEADERIMMUTABLE = 63`), zero-copy `HeaderView`, `RpmPackageView`,
+`FileEntryIter`, `DependencyIter`, `ChangelogIter`, canonical `rpmvercmp` / EVR / NEVRA
+comparison, and canonical RPM v4 `RpmHeaderBuilder` / `RpmWriter` — inspired by
+`rpm-rs/rpm` (`rpm 0.30.2`, Apache-2.0 OR MIT).
+
+- **Zero capabilities:** `caps: []`
+- **Zero `unsafe` / zero `extern service`:** 100% pure Blood, zero external dependencies (`std` only)
+- **Zero-allocation streaming readers:** `RpmPackageView.parse`, `HeaderView`, `IndexEntryIter`,
+  `FileEntryIter`, `DependencyIter`, `ChangelogIter`, and `rpmvercmp` / `compare_evr` proven
+  `@budget(max_heap_allocs: 0)` end-to-end
+- **Universal targets:** Native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown` (`0` host imports)
+
+## Modules
+
+| Module | Scope |
+|---|---|
+| `error.blood` | Zero-alloc `@derive(Copy, Eq, Show)` `RpmError` (26 variants), `ByteSpan`, checked arithmetic, alignment & NUL-string helpers |
+| `tags.blood` | RPM wire constants & librpm safety limits, `RpmTagType` (`0..=9`), 110+ official `SIGTAG_*` & `TAG_*` constants, `DependencyFlags`, `FileFlags`, POSIX `FileMode` / `FileType`, and `DigestAlgorithm` |
+| `lead.blood` | 96-byte RPM Lead (`Lead`) parser & encoder (`0xED 0xAB 0xEE 0xDB`), `PackageType` (`Binary` / `Source`), NUL-terminated 66B name field |
+| `header.blood` | Zero-copy `@derive(Copy)` `HeaderView`, `IndexEntry`, `RegionInfo` (`62`/`63`), strict bounds/alignment/NUL validation, `IndexEntryIter`, `StringArrayIter`, `U16ArrayIter`, `U32ArrayIter`, `U64ArrayIter`, and typed zero-copy getters |
+| `package_view.blood` | Zero-copy `@derive(Copy)` `RpmPackageView`, `PackageSegmentOffsets`, core metadata getters, single-pass O(1)-cached `FileEntryIter`, `DependencyIter` (all 8 strong/weak families), and `ChangelogIter` |
+| `evr.blood` | Canonical `rpmvercmp` (`~` pre-release, `^` post-release snapshot, leading-zero stripping, numeric > alpha, separator skipping), `EvrView`, `compare_evr`, `NevraView`, and `compare_nevra` |
+| `writer.blood` | Canonical RPM v4 `RpmHeaderBuilder` (ascending tag sort, automatic 2/4/8B natural alignment, region trailers, 8B signature padding) and high-level `RpmWriter` |
+
+## Feature Parity Matrix vs. `rpm 0.30.2`
+
+| Capability | `rpm 0.30.2` (Rust) | `rpm_package v0.1.0` (Blood) |
+|---|---|---|
+| Lead (96B, `0xEDABEEDB`) parse & write | `Lead` | `Lead` (`@derive(Copy)`, zero-alloc) |
+| Signature Header (8B alignment padding) & Main Header (`0x8EADE801`) | `Header<T>` (allocates index + store) | `HeaderView` (`@derive(Copy)`, zero-alloc) |
+| All 10 RPM data types (`0..=9`) + librpm sanity limits | Full | Full + strict natural alignment validation (`%2`/`%4`/`%8`) |
+| Immutable & Signature Region Tags (`62` / `63`) | Auto-emitted on build | Emitted on build + `HeaderView.region_info()` validation |
+| File list reconstruction (`DIRNAMES` + `DIRINDEXES` + `BASENAMES`, symlinks, digests, `LONGFILESIZES`) | `get_file_entries()` (`Vec<FileEntry>`) | Zero-alloc `FileEntryIter` (`@derive(Copy)`, O(1) dir cache) |
+| Dependencies (`Requires`/`Provides`/`Conflicts`/`Obsoletes` + weak deps) & Changelogs | `Vec<Dependency>` / `Vec<ChangelogEntry>` | Zero-alloc `DependencyIter` & `ChangelogIter` |
+| Canonical `rpmvercmp` & EVR / NEVRA (`~`, `^`, epochs) | Via `rpm-version 0.5` | Built-in `rpmvercmp`, `EvrView`, `NevraView` (`@budget(max_heap_allocs: 0)`) |
+| Canonical RPM v4 Header & Package Writer | `PackageBuilder` / `Header::from_entries` | `RpmHeaderBuilder` & `RpmWriter` (auto-sort, align, region tags) |
+| Freestanding `wasm32-unknown-unknown` (`0` host imports) | Yes (`default-features = false`) | Yes (`caps: []`, `0 unsafe`) |
+
+## Quick Usage
+
+### Zero-Allocation RPM Inspection (`@budget(max_heap_allocs: 0)`)
+
+```blood
+@budget(max_heap_allocs: 0)
+pub fn sum_file_sizes(rpm_bytes: [u8]) -> u64 fails { rpm_package.RpmError } {
+    let pkg: rpm_package.RpmPackageView = rpm_package.RpmPackageView.parse(rpm_bytes)?
+    let fit: rpm_package.FileEntryIter = pkg.files()?
+    let total: u64 = 0u64
+    loop {
+        let .Some(f) = fit.next()? else { break }
+        total += f.size
+    }
+    total
+}
+```
+
+### Canonical RPM Version Comparison (`rpmvercmp` & EVR)
+
+```blood
+assert rpm_package.rpmvercmp("1.0~rc1", "1.0") == .Less
+assert rpm_package.rpmvercmp("1.0^git2026", "1.0.1") == .Less
+assert rpm_package.compare_evr_bytes("1:2.3.4-5.el9", "0:9.9.9-1.el9") == .Greater
+```
+
+### Canonical RPM v4 Writing & Round-Trip
+
+```blood
+let w: rpm_package.RpmWriter = rpm_package.RpmWriter.new(
+    "nginx", "1.26.2", "2.el9", "BSD-2-Clause", "x86_64", "High performance web server",
+)?
+w.set_epoch(2u32)?
+w.set_build_time(1_730_000_000u32)?
+w.set_installed_size(1_240_000u32)?
+w.set_payload_info("cpio", "zstd", "19")?
+w.add_require("glibc", "2.34", rpm_package.DependencyFlags.from_raw(rpm_package.DEP_GE))
+let raw: Vec<u8> = w.finish("payload-bytes")?
+let pkg: rpm_package.RpmPackageView = rpm_package.RpmPackageView.parse(raw.view_of())?
+```
+
+## Verification
+
+```sh
+blood check
+blood lint
+blood test --engine vm
+blood test --engine native
+```
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).

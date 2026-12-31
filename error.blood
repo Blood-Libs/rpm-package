@@ -1,0 +1,228 @@
+/// Zero-allocation error taxonomy (`RpmError`), zero-copy `ByteSpan`, checked arithmetic,
+/// NUL-terminated string scanning, and fixed-buffer helpers shared across `rpm_package`.
+///
+/// Every error and span type derives `Copy` so parsers and streaming iterators perform
+/// zero heap allocations on both success and failure paths.
+namespace rpm_package
+
+/// Comprehensive zero-allocation error taxonomy for Linux RPM v3 / v4 decoding,
+/// header validation, metadata / file / dependency extraction, and canonical writing.
+@derive(Copy, Eq, Show)
+pub enum RpmError {
+    /// Input buffer ended before the required byte count was available.
+    Truncated { needed: u64, available: u64 }
+    /// Lead magic bytes did not match `0xED 0xAB 0xEE 0xDB`.
+    InvalidLeadMagic { b0: u8, b1: u8, b2: u8, b3: u8 }
+    /// Header magic bytes did not match `0x8E 0xAD 0xE8`.
+    InvalidHeaderMagic { b0: u8, b1: u8, b2: u8 }
+    /// Header version byte was not `1`.
+    UnsupportedHeaderVersion { version: u8 }
+    /// Header 4-byte reserved field was non-zero.
+    NonZeroHeaderReserved { raw: u32 }
+    /// Header index entry declared an unknown RPM data type outside `0..=9`.
+    InvalidTagDataType { tag: u32, raw_type: u32 }
+    /// Header declared more index entries than the librpm limit (`65535`).
+    EntryCountLimitExceeded { count: u32, limit: u32 }
+    /// Header declared a data store exceeding the librpm limit (`0x0FFF_FFFF`).
+    DataSizeLimitExceeded { size: u32, limit: u32 }
+    /// Total header size (intro + index + data store) exceeded the 256 MiB limit.
+    HeaderSizeLimitExceeded { size: u64, limit: u64 }
+    /// Non-binary array entry declared more items than the librpm limit (`0x000F_FFFF`).
+    ArrayItemCountLimitExceeded { tag: u32, count: u32, limit: u32 }
+    /// Index entry data offset was negative (`>= 0x8000_0000`) or exceeded `data_size`.
+    EntryOffsetOutOfBounds { tag: u32, raw_offset: u32, store_size: u64 }
+    /// Index entry data extent (`offset + item_bytes`) exceeded `data_size`.
+    EntryDataOutOfBounds { tag: u32, offset: u64, needed: u64, store_size: u64 }
+    /// Typed integer entry offset did not respect natural alignment (`%2`, `%4`, `%8`).
+    UnalignedEntryOffset { tag: u32, offset: u64, alignment: u64 }
+    /// `STRING`, `STRING_ARRAY`, or `I18NSTRING` entry lacked a NUL terminator inside store.
+    UnterminatedString { tag: u32, offset: u64 }
+    /// Requested tag was not present in the header.
+    TagNotFound { tag: u32 }
+    /// Tag existed in the header but with a different RPM data type than requested.
+    UnexpectedTagType { tag: u32, expected: u32, actual: u32 }
+    /// Parallel file/dependency/changelog tag arrays had mismatched lengths.
+    InconsistentTagArrayLengths
+    /// File `DIRINDEXES[i]` referenced a directory index outside `DIRNAMES`.
+    InvalidDirIndex { index: u32, dir_count: u32 }
+    /// Symbolic link file entry had an empty target in `FILELINKTOS`.
+    EmptySymlinkTarget { index: u32 }
+    /// Symbolic link declared size did not match the byte length of `FILELINKTOS[i]`.
+    SymlinkSizeMismatch { index: u32, declared: u64, target_len: u64 }
+    /// `FILEDIGESTALGO` contained an unrecognized digest algorithm ID.
+    UnknownDigestAlgorithm { raw_algo: u32 }
+    /// Non-empty file digest hex length did not match the active digest algorithm.
+    InvalidDigestLength { algo: u32, expected: u64, actual: u64 }
+    /// Region tag (`HEADERSIGNATURES` / `HEADERIMMUTABLE`) trailer was malformed.
+    InvalidRegionTag { tag: u32 }
+    /// Builder attempted to insert a duplicate tag into the same header.
+    DuplicateTag { tag: u32 }
+    /// Lead package name exceeded the 65-byte NUL-terminated capacity.
+    NameTooLong { len: u64, max: u64 }
+    /// Checked integer arithmetic overflow.
+    IntegerOverflow
+}
+
+/// Zero-copy `[start .. start + len]` byte window into an external buffer.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub start: u64
+    pub len: u64
+}
+
+@inline(always)
+pub fn ByteSpan.empty() -> ByteSpan {
+    ByteSpan { start: 0u64, len: 0u64 }
+}
+
+@inline(always)
+pub fn ByteSpan.new(start: u64, len: u64) -> ByteSpan {
+    ByteSpan { start, len }
+}
+
+@inline(always)
+pub fn ByteSpan.end(s: ByteSpan) -> u64 {
+    s.start + s.len
+}
+
+@inline(always)
+pub fn ByteSpan.is_empty(s: ByteSpan) -> bool {
+    s.len == 0u64
+}
+
+@inline(always)
+pub fn ByteSpan.slice(s: ByteSpan, buf: [u8]) -> [u8] from { buf } {
+    buf[s.start..s.start + s.len]
+}
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic & alignment helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { RpmError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { RpmError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Bytes of zero padding needed to align `n` up to a multiple of `align` (power of two).
+@inline(always)
+pub fn align_padding_u64(n: u64, align: u64) -> u64 {
+    if align <= 1u64 {
+        return 0u64
+    }
+    let rem: u64 = n % align
+    if rem == 0u64 { 0u64 } else { align - rem }
+}
+
+/// Two's complement negation `0u32 - v` for RPM negative region offsets.
+@inline(always)
+@overflow(wrap)
+pub fn neg_u32_be(mag: u32) -> u32 {
+    0u32 - mag
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc byte slice & NUL-terminated string utilities
+// ---------------------------------------------------------------------------
+
+/// Find the index of the first `0x00` byte in `buf[from_pos..limit]`, or `.None`.
+@inline(always)
+pub fn find_nul(buf: [u8], from_pos: u64, limit: u64) -> Option<u64> {
+    let i: u64 = from_pos
+    while i < limit {
+        if buf[i] == 0u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Length of the prefix of `raw` before the first `0x00` byte (or `raw.len()` if none).
+@inline(always)
+pub fn trim_nul_len(raw: [u8]) -> u64 {
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        if raw[i] == 0u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Borrow the prefix of `raw` up to (excluding) the first NUL byte without allocating.
+@inline(always)
+pub fn trim_nul_slice(raw: [u8]) -> [u8] from { raw } {
+    raw[0u64..trim_nul_len(raw)]
+}
+
+/// Exact zero-allocation byte-slice equality.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Read a 16-byte fixed array starting at `at` in `src`.
+@inline(always)
+pub fn read_fixed_16(src: [u8], at: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = src[at + i]
+        i += 1u64
+    }
+    out
+}
+
+/// Read a 66-byte fixed array (RPM Lead `name` field) starting at `at` in `src`.
+@inline(always)
+pub fn read_fixed_66(src: [u8], at: u64) -> [u8; 66] {
+    let out: [u8; 66] = [0u8; 66]
+    let i: u64 = 0u64
+    while i < 66u64 {
+        out[i] = src[at + i]
+        i += 1u64
+    }
+    out
+}
+
+/// Copy `src` into a 66-byte NUL-terminated RPM Lead `name` field (max 65 bytes).
+pub fn copy_fixed_66(src: [u8]) -> [u8; 66] fails { RpmError } {
+    if src.len() > 65u64 {
+        fail .NameTooLong { len: src.len(), max: 65u64 }
+    }
+    let out: [u8; 66] = [0u8; 66]
+    let i: u64 = 0u64
+    while i < src.len() {
+        out[i] = src[i]
+        i += 1u64
+    }
+    out
+}

@@ -1,0 +1,346 @@
+/// Comprehensive tests for canonical RPM version comparison (`rpmvercmp`),
+/// EVR (`[epoch:]version[-release]`), NEVRA (`name-[epoch:]version-release.arch`),
+/// and full `RpmWriter -> RpmPackageView` package round-trips.
+namespace rpm_package
+
+priv fn assert_ver(a: [u8], b: [u8], expected: CmpOrder) {
+    assert rpmvercmp(a, b) == expected
+    let inv: CmpOrder = match expected {
+        .Less => .Greater,
+        .Equal => .Equal,
+        .Greater => .Less,
+    }
+    assert rpmvercmp(b, a) == inv
+}
+
+test "rpmvercmp_basic_numeric_and_alpha_vectors" {
+    assert_ver("1.0", "1.0", .Equal)
+    assert_ver("1.0", "2.0", .Less)
+    assert_ver("2.0.1", "2.0.1", .Equal)
+    assert_ver("2.0", "2.0.1", .Less)
+    assert_ver("1.2", "1.10", .Less)
+    assert_ver("1.10", "1.2", .Greater)
+    assert_ver("5.0.1", "5.0.1a", .Less)
+    assert_ver("5.0.a1", "5.0.a2", .Less)
+    assert_ver("10abc", "10.1abc", .Less)
+    assert_ver("8.0", "8.0.rc1", .Less)
+    assert_ver("10a2", "10b2", .Less)
+    assert_ver("6.5p1", "6.5p10", .Less)
+    assert_ver("6.5p2", "6.6p1", .Less)
+    assert_ver("abc10", "abc10.1", .Less)
+    assert_ver("abc.4", "2", .Less)
+    assert_ver("abc.4", "8", .Less)
+    assert_ver("1.0a", "1.0aa", .Less)
+}
+
+test "rpmvercmp_leading_zeros_and_large_numbers" {
+    assert_ver("1.0.0", "1.0.00", .Equal)
+    assert_ver("10.0001", "10.1", .Equal)
+    assert_ver("10.0001", "10.0039", .Less)
+    assert_ver("10.1", "10.10001", .Less)
+    assert_ver("10.1111", "10.10001", .Less)
+    assert_ver("10.11111", "10.10001", .Greater)
+    assert_ver("20260521", "20260522", .Less)
+    assert_ver("20260521", "202605210", .Less)
+    // Arbitrarily huge integers (> u64::MAX) handled purely by digit length + ASCII
+    assert_ver("99999999999999999999999999999", "100000000000000000000000000000", .Less)
+    assert_ver("00000000000000000000000000001", "1", .Equal)
+}
+
+test "rpmvercmp_tilde_prerelease_operator" {
+    assert_ver("1.0~rc1", "1.0~rc1", .Equal)
+    assert_ver("1.0~rc1", "1.0", .Less)
+    assert_ver("1.0~rc1", "1.0~rc2", .Less)
+    assert_ver("1.0~rc1~git123", "1.0~rc1", .Less)
+    assert_ver("~1.0", "0.1", .Less)
+    assert_ver("1.0~", "1.0", .Less)
+    assert_ver("1.0~~", "1.0~", .Less)
+}
+
+test "rpmvercmp_caret_snapshot_operator" {
+    assert_ver("1.0^", "1.0^", .Equal)
+    assert_ver("1.0", "1.0^", .Less)
+    assert_ver("1.0", "1.0^git2026", .Less)
+    assert_ver("1.0^git1", "1.0^git2", .Less)
+    assert_ver("1.0^git2026", "1.0.1", .Less)
+    assert_ver("1.0^20260501", "1.0.1", .Less)
+    assert_ver("1.0^20260501^git1", "1.0^20260502", .Less)
+    assert_ver("1.0~rc1", "1.0~rc1^git1", .Less)
+    assert_ver("1.0~rc1^git1", "1.0", .Less)
+    assert_ver("1.0^git1~pre", "1.0^git1", .Less)
+    assert_ver("1.0^git1", "1.01", .Less)
+}
+
+test "rpmvercmp_separators_utf8_and_librpm_quirks" {
+    assert_ver("1e.fc33", "1.fc33", .Less)
+    assert_ver("1g.fc33", "1.fc33", .Greater)
+    assert_ver("b+", "b_", .Equal)
+    assert_ver("+b", "_b", .Equal)
+    assert_ver("+b", "++b", .Equal)
+    assert_ver("+.", "+_", .Equal)
+    assert_ver("4_0", "4.0", .Equal)
+    assert_ver("4.999", "4.999.9", .Less)
+    assert_ver("4.999", "4.99.9", .Greater)
+    // Non-ASCII bytes (UTF-8 'Á' = 0xC3 0x81) act as separators (exact parity with librpm & rpm-version)
+    let utf8_a: [u8; 8] = [49u8, 46u8, 49u8, 46u8, 0xC3u8, 0x81u8, 46u8, 49u8]
+    assert_ver(utf8_a, "1.1.1", .Equal)
+    let utf8_b: [u8; 6] = [49u8, 46u8, 49u8, 0xC3u8, 0x81u8, 49u8]
+    assert_ver(utf8_b, "1.11", .Less)
+    assert rpmvercmp("1.0", "2.0").to_i32() == -1i32
+    assert rpmvercmp("1.0", "1.0").to_i32() == 0i32
+    assert rpmvercmp("2.0", "1.0").to_i32() == 1i32
+}
+
+test "evr_parse_and_compare_epochs_versions_releases" {
+    let e1: EvrView = EvrView.parse("1:2.3.4-5.el9")
+    assert slice_eq(e1.epoch, "1")
+    assert slice_eq(e1.version, "2.3.4")
+    assert slice_eq(e1.release, "5.el9")
+
+    let e2: EvrView = EvrView.parse("2.3.4-5.el9")
+    assert e2.epoch.len() == 0u64
+    assert slice_eq(e2.version, "2.3.4")
+    assert slice_eq(e2.release, "5.el9")
+
+    // Empty epoch == "0"
+    assert compare_evr_bytes("1.2.3-45", "0:1.2.3-45") == .Equal
+    assert compare_evr_bytes("1.2.3-45", "1:1.2.3-45") == .Less
+    assert compare_evr_bytes("9.9.9-99", "1:0.0.1-1") == .Less
+    assert compare_evr_bytes("3:~1.2.3-45", "0:1.2.3-45") == .Greater
+    assert compare_evr_bytes("1.2.3-3.fc40", "1.2.3-10.fc39") == .Less
+    assert compare_evr_bytes("1.2.3-45.fc39", "1.2.3-46.fc38") == .Less
+
+    // Edge-case parsing
+    let edge1: EvrView = EvrView.parse("0:")
+    assert slice_eq(edge1.epoch, "0") && edge1.version.len() == 0u64 && edge1.release.len() == 0u64
+    let edge2: EvrView = EvrView.parse("2.0")
+    assert edge2.epoch.len() == 0u64 && slice_eq(edge2.version, "2.0") && edge2.release.len() == 0u64
+}
+
+test "nevra_parse_and_compare" {
+    let n1: NevraView = NevraView.parse("grub2-efi-x64-1:2.12-28.fc42.x86_64")
+    assert slice_eq(n1.name, "grub2-efi-x64")
+    assert slice_eq(n1.evr.epoch, "1")
+    assert slice_eq(n1.evr.version, "2.12")
+    assert slice_eq(n1.evr.release, "28.fc42")
+    assert slice_eq(n1.arch, "x86_64")
+
+    let n2: NevraView = NevraView.parse("python3.9-3.9.12-2.fc39.i386")
+    let n3: NevraView = NevraView.parse("python3.11-3.11.7-2.fc39.x86_64")
+    assert compare_nevra(n2, n3) == .Less
+    assert compare_nevra(n3, n2) == .Greater
+
+    let n4: NevraView = NevraView.parse("foo-1.2.3-45.noarch")
+    let n5: NevraView = NevraView.parse("foo-0:1.2.3-45.noarch")
+    assert compare_nevra(n4, n5) == .Equal
+}
+
+test "rpm_writer_full_roundtrip_metadata_files_deps_and_payload" {
+    let w: RpmWriter = RpmWriter.new(
+        "openssl-libs",
+        "3.2.2",
+        "6.el9",
+        "Apache-2.0",
+        "x86_64",
+        "A general purpose cryptography library with TLS implementation",
+    )?
+    w.set_epoch(1u32)?
+    w.set_description("The OpenSSL toolkit provides support for secure communications.")?
+    w.set_vendor("Rocky Enterprise Software Foundation")?
+    w.set_url("https://www.openssl.org/")?
+    w.set_build_time(1_731_000_000u32)?
+    w.set_installed_size(5_432_100u32)?
+    w.set_payload_info("cpio", "zstd", "19")?
+    w.sig.add_string(
+        SIGTAG_SHA256,
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    )?
+
+    let dg_lib: [u8] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    w.add_file(
+        "/usr/lib64/",
+        "libssl.so.3.2.2",
+        720_000u32,
+        FileMode.regular(0o755u16),
+        1_731_000_000u32,
+        FileFlags.from_raw(0u32),
+        dg_lib,
+        "",
+        "root",
+        "root",
+    )
+    w.add_file(
+        "/usr/lib64/",
+        "libssl.so.3",
+        15u32,
+        FileMode.symlink(0o777u16),
+        1_731_000_000u32,
+        FileFlags.from_raw(0u32),
+        "",
+        "libssl.so.3.2.2",
+        "root",
+        "root",
+    )
+    w.add_require("glibc", "2.34", DependencyFlags.from_raw(DEP_GE))
+    w.add_provide("libssl.so.3()(64bit)", "", DependencyFlags.from_raw(DEP_ANY))
+    w.add_changelog(1_731_000_000u32, "Builder <releng@rockylinux.org> - 1:3.2.2-6", "- CVE patch")
+
+    let payload: [u8] = [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8, 0x00u8, 0x58u8, 0x00u8, 0x00u8]
+    let rpm_bytes: Vec<u8> = w.finish(payload)?
+
+    let pkg: RpmPackageView = RpmPackageView.parse(rpm_bytes.view_of())?
+    assert slice_eq(pkg.lead_name(), "openssl-libs-3.2.2-6.el9")
+    assert slice_eq(pkg.name()?, "openssl-libs")
+    assert slice_eq(pkg.version()?, "3.2.2")
+    assert slice_eq(pkg.release()?, "6.el9")
+    assert pkg.epoch()? == 1u32
+    assert slice_eq(pkg.license()?, "Apache-2.0")
+    assert slice_eq(pkg.arch()?, "x86_64")
+    assert slice_eq(pkg.os()?, "linux")
+    assert slice_eq(pkg.vendor()?, "Rocky Enterprise Software Foundation")
+    assert slice_eq(pkg.url()?, "https://www.openssl.org/")
+    assert pkg.build_time()? == 1_731_000_000u64
+    assert pkg.installed_size()? == 5_432_100u64
+    assert slice_eq(pkg.payload_format()?, "cpio")
+    assert slice_eq(pkg.payload_compressor()?, "zstd")
+    assert slice_eq(pkg.payload_flags()?, "19")
+    assert slice_eq(
+        pkg.sig_sha256()?,
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    )
+    assert pkg.sig_payload_size()? == payload.len()
+    assert pkg.sig_size()? == pkg.header.byte_len() + payload.len()
+    assert slice_eq(pkg.payload(), payload)
+
+    // Both signature and main headers carry valid region tags
+    let .Some(sreg) = pkg.signature.region_info()? else { assert false }
+    assert sreg.tag == TAG_HEADERSIGNATURES
+    let .Some(mreg) = pkg.header.region_info()? else { assert false }
+    assert mreg.tag == TAG_HEADERIMMUTABLE
+}
+
+test "rpm_writer_empty_files_and_minimal_package" {
+    let w: RpmWriter = RpmWriter.new("meta-empty", "0.1", "1", "MIT", "noarch", "Metapackage")?
+    let rpm_bytes: Vec<u8> = w.finish([])?
+    let pkg: RpmPackageView = RpmPackageView.parse(rpm_bytes.view_of())?
+    assert pkg.files()?.len() == 0u32
+    assert pkg.requires()?.len() == 0u32
+    assert pkg.provides()?.len() == 0u32
+    assert pkg.changelog()?.len() == 0u32
+    assert pkg.payload().len() == 0u64
+    assert !pkg.is_source_package()
+}
+
+test "file_mode_all_posix_types_and_file_flags" {
+    assert FileMode.regular(0o755u16).file_type() == .Regular
+    assert FileMode.regular(0o755u16).permissions() == 0o755u16
+    assert FileMode.dir(0o750u16).file_type() == .Dir
+    assert FileMode.symlink(0o777u16).file_type() == .SymbolicLink
+    assert FileMode.from_raw(MODE_FIFO | 0o600u16).file_type() == .Fifo
+    assert FileMode.from_raw(MODE_CHAR_DEV | 0o666u16).file_type() == .CharacterDevice
+    assert FileMode.from_raw(MODE_BLOCK_DEV | 0o660u16).file_type() == .BlockDevice
+    assert FileMode.from_raw(MODE_SOCKET | 0o755u16).file_type() == .Socket
+    assert FileMode.from_raw(0xF000u16).file_type() == .Other
+
+    let ff: FileFlags = FileFlags.from_raw(FILE_FLAG_CONFIG | FILE_FLAG_NOREPLACE | FILE_FLAG_DOC | FILE_FLAG_GHOST | FILE_FLAG_LICENSE)
+    assert ff.is_config() && ff.is_noreplace() && ff.is_doc() && ff.is_ghost() && ff.is_license()
+    assert ff.bits() == (FILE_FLAG_CONFIG | FILE_FLAG_NOREPLACE | FILE_FLAG_DOC | FILE_FLAG_GHOST | FILE_FLAG_LICENSE)
+}
+
+test "dependency_flags_all_comparators_and_qualifiers" {
+    assert slice_eq(DependencyFlags.from_raw(DEP_ANY).comparator_bytes(), "")
+    assert slice_eq(DependencyFlags.from_raw(DEP_LESS).comparator_bytes(), "<")
+    assert slice_eq(DependencyFlags.from_raw(DEP_GREATER).comparator_bytes(), ">")
+    assert slice_eq(DependencyFlags.from_raw(DEP_EQUAL).comparator_bytes(), "=")
+    assert slice_eq(DependencyFlags.from_raw(DEP_LE).comparator_bytes(), "<=")
+    assert slice_eq(DependencyFlags.from_raw(DEP_GE).comparator_bytes(), ">=")
+
+    let rpmlib_dep: DependencyFlags = DependencyFlags.from_raw(DEP_RPMLIB | DEP_LE)
+    assert rpmlib_dep.has(DEP_RPMLIB)
+    assert slice_eq(rpmlib_dep.comparator_bytes(), "<=")
+    let cfg_dep: DependencyFlags = DependencyFlags.from_raw(DEP_CONFIG | DEP_EQUAL | DEP_META)
+    assert cfg_dep.has(DEP_CONFIG) && cfg_dep.has(DEP_META)
+    assert slice_eq(cfg_dep.comparator_bytes(), "=")
+}
+
+test "digest_algorithm_all_variants_and_hex_lengths" {
+    assert DigestAlgorithm.from_u32(1u32) == .Some(.Md5)
+    assert DigestAlgorithm.Md5.hex_len() == 32u64
+    assert DigestAlgorithm.from_u32(11u32) == .Some(.Sha2_224)
+    assert DigestAlgorithm.Sha2_224.hex_len() == 56u64
+    assert DigestAlgorithm.from_u32(8u32) == .Some(.Sha2_256)
+    assert DigestAlgorithm.Sha2_256.hex_len() == 64u64
+    assert DigestAlgorithm.from_u32(12u32) == .Some(.Sha3_256)
+    assert DigestAlgorithm.Sha3_256.hex_len() == 64u64
+    assert DigestAlgorithm.from_u32(9u32) == .Some(.Sha2_384)
+    assert DigestAlgorithm.Sha2_384.hex_len() == 96u64
+    assert DigestAlgorithm.from_u32(10u32) == .Some(.Sha2_512)
+    assert DigestAlgorithm.Sha2_512.hex_len() == 128u64
+    assert DigestAlgorithm.from_u32(14u32) == .Some(.Sha3_512)
+    assert DigestAlgorithm.Sha3_512.hex_len() == 128u64
+    assert DigestAlgorithm.from_u32(42u32) is .None
+}
+
+test "header_builder_string_array_vecs_and_unterminated_rejection" {
+    let items: Vec<Vec<u8>> = []
+    let v0: Vec<u8> = [114u8, 112u8, 109u8] // "rpm"
+    let v1: Vec<u8> = [100u8, 110u8, 102u8] // "dnf"
+    items.push(move v0)
+    items.push(move v1)
+
+    let b: RpmHeaderBuilder = RpmHeaderBuilder.new()
+    b.add_string_array_vecs(TAG_PROVIDENAME, items)?
+    assert b.entry_count() == 1u64
+    let raw: Vec<u8> = b.build(.None, false)?
+    let hv: HeaderView = HeaderView.parse(raw.view_of(), false)?
+    let it: StringArrayIter = hv.iter_string_array(TAG_PROVIDENAME)?
+    let .Some(s0) = it.next() else { assert false }
+    assert slice_eq(s0, "rpm")
+    let .Some(s1) = it.next() else { assert false }
+    assert slice_eq(s1, "dnf")
+    assert it.next() is .None
+
+    let b2: RpmHeaderBuilder = RpmHeaderBuilder.new()
+    let saw_unterm: bool = false
+    b2.add_string_array_nul(TAG_PROVIDENAME, "missing_nul", 1u32) catch {
+        RpmError.UnterminatedString { tag, .. } => {
+            assert tag == TAG_PROVIDENAME
+            saw_unterm = true
+        },
+        _ => assert false,
+    }
+    assert saw_unterm
+}
+
+test "tag_type_roundtrip_and_alignment_table" {
+    let code: u32 = 0u32
+    while code <= 9u32 {
+        let .Some(t) = RpmTagType.from_u32(code) else { assert false }
+        assert t.to_u32() == code
+        code += 1u32
+    }
+    assert RpmTagType.from_u32(10u32) is .None
+    assert RpmTagType.Int16.alignment() == 2u64
+    assert RpmTagType.Int32.alignment() == 4u64
+    assert RpmTagType.Int64.alignment() == 8u64
+    assert RpmTagType.String.alignment() == 1u64
+    assert RpmTagType.Int64.fixed_item_size() == 8u64
+}
+
+test "rpm_writer_optional_metadata_tags_and_source_rpm" {
+    let w: RpmWriter = RpmWriter.new("curl", "8.9.1", "2.fc41", "curl", "x86_64", "URL transfer tool")?
+    w.header.add_string(TAG_SOURCERPM, "curl-8.9.1-2.fc41.src.rpm")?
+    w.header.add_string(TAG_BUILDHOST, "buildvm-x86-01.fedoraproject.org")?
+    w.header.add_string(TAG_PACKAGER, "Fedora Project")?
+    w.header.add_i18n_string(TAG_GROUP, "Applications/Internet")?
+    w.sig.add_string(SIGTAG_SHA1, "0123456789abcdef0123456789abcdef01234567")?
+    let raw: Vec<u8> = w.finish("CURL-PAYLOAD")?
+
+    let pkg: RpmPackageView = RpmPackageView.parse(raw.view_of())?
+    assert !pkg.is_source_package()
+    assert slice_eq(pkg.source_rpm()?, "curl-8.9.1-2.fc41.src.rpm")
+    assert slice_eq(pkg.build_host()?, "buildvm-x86-01.fedoraproject.org")
+    assert slice_eq(pkg.packager()?, "Fedora Project")
+    assert slice_eq(pkg.group()?, "Applications/Internet")
+    assert slice_eq(pkg.sig_sha1()?, "0123456789abcdef0123456789abcdef01234567")
+}
