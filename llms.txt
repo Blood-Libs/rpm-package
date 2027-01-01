@@ -1,0 +1,28 @@
+# rpm-package (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Linux RPM v3/v4 binary package codec: 96B Lead, Signature/Immutable headers, file/dep/changelog iterators, rpmvercmp EVR/NEVRA & RpmWriter
+
+- Version: v0.1.0
+- Package name: rpm_package
+- Install: `blood pkg add github:Blood-Libs/rpm-package@v0.1.0 --name rpm_package`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/rpm-package
+- Docs: https://blood-libs.github.io/rpm-package/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.129 ms vs Rust 0.184 ms (1.42x Rust/Blood)
+- WASM32: Blood 0.135 ms vs Rust 0.243 ms
+- Native ELF: Blood 158.3 KiB vs Rust 350.9 KiB (-55%)
+- Peak RSS: Blood 1896 KiB vs Rust 2248 KiB (-16%)
+
+## Modules (7 source files, 5503 LOC, 15 pub fn)
+- `error.blood` (228 LOC, 11 pub fn, 2 pub types)
+- `evr.blood` (365 LOC, 4 pub fn, 3 pub types)
+- `header.blood` (667 LOC, 0 pub fn, 8 pub types)
+- `lead.blood` (168 LOC, 0 pub fn, 2 pub types)
+- `package_view.blood` (1043 LOC, 0 pub fn, 8 pub types)
+- `tags.blood` (578 LOC, 0 pub fn, 243 pub types)
+- `writer.blood` (757 LOC, 0 pub fn, 2 pub types)
